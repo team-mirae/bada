@@ -55,7 +55,7 @@ target_link_libraries(bada_engine INTERFACE Threads::Threads ${CMAKE_DL_LIBS} m)
 # and the session and context every frontend shares.
 add_library(bada_core STATIC
   src/core/engine.cpp src/core/harness.cpp src/core/json.cpp src/core/keys.cpp
-  src/core/keytable.cpp src/core/reply.cpp src/core/settings.cpp src/core/tide.cpp)
+  src/core/keytable.cpp src/core/reply.cpp src/core/settings.cpp src/core/tide.cpp src/core/tide_crypto.cpp)
 target_include_directories(bada_core PUBLIC src/core)
 target_link_libraries(bada_core PUBLIC bada_engine)
 
@@ -94,20 +94,23 @@ if(BADA_CLI)
   install(FILES src/com.teammirae.bada.settings.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 endif()
 
-# What both frontends share beyond the core: the published state, and bada-tide's keyboards.
-add_library(bada_common STATIC src/common/publish.cpp src/common/tide_hub.cpp)
+# What both frontends share beyond the core: the published state, and bada-tide's keyboards and
+# their pairing keys.
+add_library(bada_common STATIC src/common/publish.cpp src/common/tide_hub.cpp src/common/tide_keys.cpp)
 target_include_directories(bada_common PUBLIC src/common)
 target_link_libraries(bada_common PUBLIC bada_core PkgConfig::DBUS Threads::Threads)
 
-# bada-tide (docs/bada-tide-v1.md): the user at the seat may open the hidraw nodes of the keyboards
+# bada-tide (docs/bada-tide-v2.md): the user at the seat may open the hidraw nodes of the keyboards
 # bada's translators name (tide/), as udev's uaccess tag gives them.
 set(BADA_UDEV_RULESDIR "${CMAKE_INSTALL_PREFIX}/lib/udev/rules.d" CACHE STRING "Where udev reads rules from")
 install(FILES udev/70-bada-tide.rules DESTINATION ${BADA_UDEV_RULESDIR})
 
 if(BADA_FCITX5)
   find_package(Fcitx5Core 5.0 REQUIRED)
+  # The notifications addon's header: bada-tide's pairing messages (the addon itself is optional).
+  find_package(Fcitx5Module REQUIRED COMPONENTS Notifications)
   add_library(bada-fcitx5 MODULE src/fcitx5/bada_fcitx5.cpp)
-  target_link_libraries(bada-fcitx5 PRIVATE Fcitx5::Core bada_common)
+  target_link_libraries(bada-fcitx5 PRIVATE Fcitx5::Core Fcitx5::Module::Notifications bada_common)
   # The engine's symbols stay inside the addon.
   target_link_options(bada-fcitx5 PRIVATE "LINKER:--exclude-libs,ALL")
   set_target_properties(bada-fcitx5 PROPERTIES PREFIX "lib")
@@ -152,8 +155,9 @@ if(BADA_TESTS)
   target_compile_definitions(bada_core_tests PRIVATE BADA_ROOT="${BADA_ROOT}")
   add_test(NAME core COMMAND bada_core_tests)
 
-  # bada-tide: translators, templates, the deny list, the lease, the report descriptor, and the hub
-  # on a /sys and /dev of its own.
+  # bada-tide: translators, templates, the deny list, the cryptography, the lease and the paired
+  # sessions against a keyboard of the test's own, the report descriptor, and the hub on a /sys and
+  # /dev of its own.
   add_executable(bada_tide_tests tests/tide_tests.cpp)
   target_link_libraries(bada_tide_tests PRIVATE bada_common)
   target_compile_definitions(bada_tide_tests PRIVATE BADA_ROOT="${BADA_ROOT}")

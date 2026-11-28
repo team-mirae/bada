@@ -58,7 +58,7 @@ public:
         StateSink* sink = nullptr;
         // One line for the log. Never typed text.
         std::function<void(const std::string&)> log;
-        // bada-tide's status (docs/bada-tide-v1.md §8), as src/common/tide_hub.h has it: JSON
+        // bada-tide's status (docs/bada-tide-v2.md §9), as src/common/tide_hub.h has it: JSON
         // {"links": [...], "problems": [...]}. Unset: the harness has no tide.
         std::function<std::string()> tide;
     };

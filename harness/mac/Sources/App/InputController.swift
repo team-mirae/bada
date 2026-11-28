@@ -325,6 +325,17 @@ final class BadaInputController: IMKInputController, TextTarget {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettings(_:)), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Open Settings Folder", action: #selector(openSettingsFolder(_:)), keyEquivalent: ""))
+        // bada-tide §3: pairing, for the keyboards connected now whose translator is major 2.
+        for t in Tide.pairable {
+            let pair = NSMenuItem(title: t.paired ? "Pair \(t.name) Again…" : "Pair Keyboard: \(t.name)…", action: #selector(pairTide(_:)), keyEquivalent: "")
+            pair.representedObject = t.id
+            menu.addItem(pair)
+            if t.paired {
+                let forget = NSMenuItem(title: "Forget Keyboard: \(t.name)", action: #selector(forgetTide(_:)), keyEquivalent: "")
+                forget.representedObject = t.id
+                menu.addItem(forget)
+            }
+        }
         if !AXIsProcessTrusted() || !HIDKeys.isAllowed {
             menu.addItem(NSMenuItem(title: "Allow Language Keys Everywhere…", action: #selector(allowKeys(_:)), keyEquivalent: ""))
         }
@@ -361,6 +372,16 @@ final class BadaInputController: IMKInputController, TextTarget {
     @objc func openSettingsFolder(_ sender: Any?) {
         try? FileManager.default.createDirectory(at: Bada.folder, withIntermediateDirectories: true)
         NSWorkspace.shared.open(Bada.folder)
+    }
+
+    @objc func pairTide(_ sender: Any?) {
+        guard let id = item(sender)?.representedObject as? String, let t = Tide.pairable.first(where: { $0.id == id }) else { return }
+        TidePairingWindow.shared.show(t)
+    }
+
+    @objc func forgetTide(_ sender: Any?) {
+        guard let id = item(sender)?.representedObject as? String else { return }
+        Tide.forget(id)
     }
 
     /// Asks for Accessibility (the key tap) and Input Monitoring (the PC boards' keys and Caps Lock).

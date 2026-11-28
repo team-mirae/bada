@@ -1,7 +1,7 @@
 {
   "format": "bada-tide-translator/1",
   "id": "ikarosu",
-  "name": "ikarosu on the HHKB Professional HYBRID Type-S, JIS (team-mirae/ikarosu 667d968c, main)",
+  "name": "ikarosu on the HHKB Professional HYBRID Type-S, JIS, tide v2 (team-mirae/ikarosu 8082dae, main)",
   "match": {
     "vendor_id": 1278,
     "product_id": 34,
@@ -10,27 +10,47 @@
     "report_size": 64
   },
   "version": {
-    "major": 1,
+    "major": 2,
     "minor": 0
   },
+  "security": {
+    "scheme": "paired-hmac-sha256-chacha20",
+    "pairing": "A S D F held 2 s, nothing else",
+    "slots": 4,
+    "spec": "https://github.com/team-mirae/ikarosu/blob/main/docs/tide.md"
+  },
+  "pair": {
+    "send": "AA AA F1 20 20 {key:32}",
+    "reply": "55 55 F1 {status} 20 {len} {slot}"
+  },
+  "unpair_all": {
+    "send": "AA AA F1 21 00",
+    "reply": "55 55 F1 {status} 21 {len}"
+  },
   "hello": {
-    "send": "AA AA F1 01 02 {major} {minor}",
-    "reply": "55 55 F1 {status} 01 06 {major} {minor} {features} {lease_ms:le16}"
+    "send": "AA AA F1 01 12 {major} {minor} {nh:16}",
+    "reply": "55 55 F1 {status} 01 {len} {major} {minor} {features} {lease_ms:le16} {nk:16} {nh_echo:4}"
+  },
+  "auth": {
+    "send": "AA AA F1 02 11 {slot} {tag:16}",
+    "reply": "55 55 F1 {status} 02 {len} {remaining_ms:le16}"
   },
   "state": {
-    "send": "AA AA F1 02 04 {mode} {profile} {caps} {take}",
-    "reply": "55 55 F1 {status} 02 06"
+    "send": "AA AA F1 03 14 {ctr:le32} {mode} {profile} {caps} {take} {tag:12}",
+    "reply": "55 55 F1 {status} 03 {len} {enc:6}"
   },
   "key": {
-    "recv": "55 55 F1 00 10 09 {usage} {edge} {mods} {seq} {time_ms:le32} {flags}"
+    "recv": "55 55 F1 00 10 0C {seq:le32} {enc:8}"
   },
   "values": {
     "status": {
       "ok": 0,
       "unsupported": 1,
-      "no-lease": 2,
+      "no-session": 2,
       "bad-value": 3,
-      "blocked": 4
+      "blocked": 4,
+      "presence-needed": 5,
+      "auth-failed": 6
     },
     "mode": {
       "muhenkan": 0,
@@ -39,7 +59,8 @@
     "profile_none": 255,
     "features": {
       "keys": 1,
-      "take": 16
+      "take": 16,
+      "paired": 32
     },
     "usage": {
       "Backquote": 53,

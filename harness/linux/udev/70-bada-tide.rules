@@ -1,4 +1,4 @@
-# bada-tide (docs/bada-tide-v1.md): the user at the seat may open the hidraw node of a keyboard one
+# bada-tide (docs/bada-tide-v2.md): the user at the seat may open the hidraw node of a keyboard one
 # of bada's translators (tide/ in the repository) names, so the harness can hold its lease. Only the
 # keyboard's own interfaces, only for the user logged in at the seat (uaccess); nothing else is
 # opened to anyone. A keyboard project's own translator may need a rule of its own here.

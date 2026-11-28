@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdio>
 
+#include "tide_crypto.h"
+
 namespace bada::tide {
 namespace {
 
@@ -57,6 +59,71 @@ bool Known(const std::string& key) {
     return std::find(keys.begin(), keys.end(), key) != keys.end();
 }
 
+// A slug (`ikarosu`, `dmk-hhkb-hybrid`): the id names the key's file (§3).
+bool Slug(const std::string& id) {
+    if (id.empty() || id.front() == '-' || id.back() == '-') return false;
+    for (size_t i = 0; i < id.size(); ++i) {
+        const char c = id[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c == '-' && id[i - 1] != '-');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// What a field of a message must be: a number (`width` 0: any width), or `width` bytes as they are.
+struct Rule {
+    const char* name;
+    bool raw = false;
+    int width = 0;
+    bool required = false;
+};
+
+// Checks a template's fields against its message's (§8, "Fields"). A send template may hold only
+// fields bada fills; a reply may hold others, which are read and ignored.
+void CheckFields(const Template& t, const std::string& what, const std::vector<Rule>& rules, bool send) {
+    for (const Template::Token& token : t.tokens()) {
+        if (!token.field) continue;
+        const auto rule = std::find_if(rules.begin(), rules.end(), [&](const Rule& r) { return token.name == r.name; });
+        if (rule == rules.end()) {
+            if (send) throw Bad{what + " has {" + token.name + "}, which bada doesn't fill"};
+            continue;
+        }
+        if (rule->raw != token.raw || (rule->width && rule->width != token.width)) {
+            const std::string want = rule->raw ? std::to_string(rule->width) + " bytes"
+                                     : rule->width ? "a number of " + std::to_string(rule->width) + " bytes"
+                                                   : "a number";
+            throw Bad{what + "'s {" + token.name + "} isn't " + want};
+        }
+    }
+    for (const Rule& r : rules) {
+        if (r.required && !t.Find(r.name)) throw Bad{what + " has no {" + std::string(r.name) + "}"};
+    }
+}
+
+Bytes Le32(std::uint32_t v) {
+    return {static_cast<std::uint8_t>(v), static_cast<std::uint8_t>(v >> 8), static_cast<std::uint8_t>(v >> 16),
+            static_cast<std::uint8_t>(v >> 24)};
+}
+
+Bytes Text(const char* s) { return Bytes(s, s + std::char_traits<char>::length(s)); }
+
+// The nonce of E_R and E_E (§4): 'R' or 'E', three zeros, the counter, four zeros.
+Bytes Nonce(char dir, std::uint32_t n) {
+    Bytes nonce(12, 0);
+    nonce[0] = static_cast<std::uint8_t>(dir);
+    const Bytes c = Le32(n);
+    std::copy(c.begin(), c.end(), nonce.begin() + 4);
+    return nonce;
+}
+
+Bytes Cut(const crypto::Digest& d, size_t n) { return Bytes(d.begin(), d.begin() + static_cast<std::ptrdiff_t>(n)); }
+
+constexpr std::uint64_t kAnswerMs = 1000;    // a reply answers a request of the last second (§4)
+constexpr std::uint64_t kQuietMs = 2000;     // a link that hears nothing for this long takes nothing (§5)
+constexpr std::uint64_t kAgainMs = 60000;    // unsupported, silent, an error: tried again after a minute
+constexpr std::uint64_t kPairEveryMs = 500;  // pair and unpair_all, again while presence is needed (§3)
+constexpr std::uint64_t kPairForMs = 60000;  // and for this long
+
 }  // namespace
 
 const std::vector<std::string>& Keys() {
@@ -100,7 +167,10 @@ std::optional<Template> Template::Parse(std::string_view text) {
             const std::string_view inner = part.substr(1, part.size() - 2);
             const size_t colon = inner.find(':');
             const std::string_view name = inner.substr(0, colon);
-            if (name.empty() || name.find(':') != std::string_view::npos) return std::nullopt;
+            if (name.empty()) return std::nullopt;
+            for (const char c : name) {
+                if (!((c >= 'a' && c <= 'z') || c == '_')) return std::nullopt;
+            }
             token.field = true;
             token.name = std::string(name);
             if (colon != std::string_view::npos) {
@@ -109,7 +179,14 @@ std::optional<Template> Template::Parse(std::string_view text) {
                 else if (w == "le32") token.width = 4;
                 else if (w == "be16") token.width = 2, token.big_endian = true;
                 else if (w == "be32") token.width = 4, token.big_endian = true;
-                else return std::nullopt;
+                else if (!w.empty() && w.size() <= 2 && w[0] >= '1' && w[0] <= '9' &&
+                         std::all_of(w.begin(), w.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+                    // A byte count: that many bytes, as they are (§8).
+                    token.raw = true;
+                    token.width = std::stoi(std::string(w));
+                } else {
+                    return std::nullopt;
+                }
             }
         } else {
             if (part.size() != 2 || !std::isxdigit(static_cast<unsigned char>(part[0])) ||
@@ -136,16 +213,29 @@ std::string Template::LiteralPrefix() const {
     return out;
 }
 
-std::optional<std::vector<std::uint8_t>> Template::Encode(const std::map<std::string, int>& fields, size_t size) const {
-    std::vector<std::uint8_t> out;
+const Template::Token* Template::Find(const std::string& name) const {
+    for (const Token& t : tokens_) {
+        if (t.field && t.name == name) return &t;
+    }
+    return nullptr;
+}
+
+std::optional<Bytes> Template::Encode(const Fields& fields, size_t size) const {
+    Bytes out;
     for (const Token& t : tokens_) {
         if (!t.field) {
             out.push_back(t.byte);
             continue;
         }
-        const auto it = fields.find(t.name);
-        if (it == fields.end()) return std::nullopt;
-        std::vector<std::uint8_t> bytes;
+        if (t.raw) {
+            const auto it = fields.raw.find(t.name);
+            if (it == fields.raw.end() || it->second.size() != static_cast<size_t>(t.width)) return std::nullopt;
+            out.insert(out.end(), it->second.begin(), it->second.end());
+            continue;
+        }
+        const auto it = fields.n.find(t.name);
+        if (it == fields.n.end()) return std::nullopt;
+        Bytes bytes;
         for (int b = 0; b < t.width; ++b) bytes.push_back(static_cast<std::uint8_t>((it->second >> (8 * b)) & 0xFF));
         if (t.big_endian) std::reverse(bytes.begin(), bytes.end());
         out.insert(out.end(), bytes.begin(), bytes.end());
@@ -155,8 +245,14 @@ std::optional<std::vector<std::uint8_t>> Template::Encode(const std::map<std::st
     return out;
 }
 
-std::optional<std::map<std::string, int>> Template::Decode(const std::vector<std::uint8_t>& report) const {
-    std::map<std::string, int> fields;
+std::optional<Bytes> Template::Encode(const std::map<std::string, int>& fields, size_t size) const {
+    Fields f;
+    for (const auto& [k, v] : fields) f.n[k] = static_cast<std::uint32_t>(v);
+    return Encode(f, size);
+}
+
+std::optional<Fields> Template::Decode(const Bytes& report) const {
+    Fields fields;
     size_t i = 0;
     for (const Token& t : tokens_) {
         if (!t.field) {
@@ -165,25 +261,30 @@ std::optional<std::map<std::string, int>> Template::Decode(const std::vector<std
             continue;
         }
         if (i + static_cast<size_t>(t.width) > report.size()) return std::nullopt;
-        std::vector<std::uint8_t> bytes(report.begin() + static_cast<std::ptrdiff_t>(i),
-                                        report.begin() + static_cast<std::ptrdiff_t>(i) + t.width);
+        Bytes bytes(report.begin() + static_cast<std::ptrdiff_t>(i),
+                    report.begin() + static_cast<std::ptrdiff_t>(i) + t.width);
+        i += static_cast<size_t>(t.width);
+        if (t.raw) {
+            fields.raw[t.name] = std::move(bytes);
+            continue;
+        }
         if (t.big_endian) std::reverse(bytes.begin(), bytes.end());
         std::uint32_t v = 0;
         for (size_t b = 0; b < bytes.size(); ++b) v |= static_cast<std::uint32_t>(bytes[b]) << (8 * b);
-        fields[t.name] = static_cast<int>(v);
-        i += static_cast<size_t>(t.width);
+        fields.n[t.name] = v;
     }
     return fields;
 }
 
-// --- §7
+// --- §10
 
-std::string Refused(const Template& hello, const Template& state, int report_size) {
+std::string Refused(const std::vector<std::pair<std::string, const Template*>>& sends, int report_size) {
     static const std::vector<std::string> pfu = {"AA AA E0", "AA AA E1", "AA AA E2", "AA AA E3", "AA AA E4",
                                                  "AA AA E5", "AA AA E6", "AA AA E7", "AA AA 86", "AA AA 04",
                                                  "AA AA 07", "AA AA 08", "AA AA D0"};
     static const std::vector<std::string> via = {"05", "07", "0B", "0C", "12", "13"};
-    for (const auto& [name, t] : {std::pair<const char*, const Template*>{"hello", &hello}, {"state", &state}}) {
+    for (const auto& [name, t] : sends) {
+        if (!t) continue;
         const std::string prefix = t->LiteralPrefix();
         for (const std::string& p : pfu) {
             if (prefix.rfind(p, 0) == 0) return name;
@@ -214,6 +315,7 @@ std::optional<Translator> Translator::Parse(std::string_view text, std::string* 
         Translator t;
         t.id = o.GetString("id");
         if (t.id.empty()) throw Bad{"id is missing"};
+        if (!Slug(t.id)) throw Bad{"id isn't a slug (a-z, 0-9 and single hyphens)"};
         t.name = o.GetString("name", t.id);
         const json::Value& m = *Obj(o, "match", "match");
         t.match.vendor_id = IntOf(m, "vendor_id", "match");
@@ -225,7 +327,15 @@ std::optional<Translator> Translator::Parse(std::string_view text, std::string* 
         t.match.version_min = Int(m.Get("version_min"));
         t.match.version_max = Int(m.Get("version_max"));
         const json::Value& version = *Obj(o, "version", "version");
-        if (Int(version.Get("major")) != kMajor) throw Bad{"version.major isn't " + std::to_string(kMajor)};
+        const std::optional<int> major = Int(version.Get("major"));
+        if (!major || *major < kMinMajor || *major > kMaxMajor) throw Bad{"version.major isn't 1 or 2"};
+        t.major = *major;
+        t.minor = std::clamp(Int(version.Get("minor")).value_or(0), 0, 255);
+        const bool v2 = t.major == 2;
+        for (const char* only : {"security", "pair", "unpair_all", "auth"}) {
+            if (!v2 && o.Get(only)) throw Bad{std::string(only) + " is major 2's, and version.major is 1"};
+        }
+
         const json::Value& hello = *Obj(o, "hello", "hello");
         const json::Value& state = *Obj(o, "state", "state");
         const json::Value& key = *Obj(o, "key", "key");
@@ -234,10 +344,61 @@ std::optional<Translator> Translator::Parse(std::string_view text, std::string* 
         t.state_send = TemplateOf(state, "send", "state");
         t.state_reply = TemplateOf(state, "reply", "state");
         t.key_recv = TemplateOf(key, "recv", "key");
+        const Rule status{"status", false, 1, true};
+        if (v2) {
+            const json::Value& security = *Obj(o, "security", "security");
+            if (security.GetString("scheme") != "paired-hmac-sha256-chacha20") {
+                throw Bad{"security.scheme isn't paired-hmac-sha256-chacha20"};
+            }
+            t.security.pairing = security.GetString("pairing");
+            t.security.slots = Int(security.Get("slots")).value_or(4);
+            if (t.security.slots < 1 || t.security.slots > 255) throw Bad{"security.slots is out of range"};
+            const json::Value& pair = *Obj(o, "pair", "pair");
+            const json::Value& unpair = *Obj(o, "unpair_all", "unpair_all");
+            const json::Value& auth = *Obj(o, "auth", "auth");
+            t.pair_send = TemplateOf(pair, "send", "pair");
+            t.pair_reply = TemplateOf(pair, "reply", "pair");
+            t.unpair_send = TemplateOf(unpair, "send", "unpair_all");
+            t.unpair_reply = TemplateOf(unpair, "reply", "unpair_all");
+            t.auth_send = TemplateOf(auth, "send", "auth");
+            t.auth_reply = TemplateOf(auth, "reply", "auth");
+            CheckFields(t.hello_send, "hello.send", {{"major"}, {"minor"}, {"nh", true, 16, true}}, true);
+            CheckFields(t.hello_reply, "hello.reply",
+                        {status, {"major"}, {"minor"}, {"features"}, {"lease_ms"}, {"nk", true, 16, true},
+                         {"nh_echo", true, 4, true}},
+                        false);
+            CheckFields(*t.auth_send, "auth.send", {{"slot", false, 1, true}, {"tag", true, 16, true}}, true);
+            CheckFields(*t.auth_reply, "auth.reply", {status, {"remaining_ms"}}, false);
+            CheckFields(t.state_send, "state.send",
+                        {{"ctr", false, 4, true}, {"mode"}, {"profile"}, {"caps"}, {"take"}, {"tag", true, 12, true}},
+                        true);
+            CheckFields(t.state_reply, "state.reply", {status, {"enc", true, 6, true}}, false);
+            CheckFields(t.key_recv, "key.recv", {{"seq", false, 4, true}, {"enc", true, 8, true}}, false);
+            CheckFields(*t.pair_send, "pair.send", {{"key", true, 32, true}}, true);
+            CheckFields(*t.pair_reply, "pair.reply", {status, {"slot", false, 1, true}}, false);
+            CheckFields(*t.unpair_send, "unpair_all.send", {}, true);
+            CheckFields(*t.unpair_reply, "unpair_all.reply", {status}, false);
+        } else {
+            CheckFields(t.hello_send, "hello.send", {{"major"}, {"minor"}}, true);
+            CheckFields(t.hello_reply, "hello.reply", {status, {"major"}, {"minor"}, {"features"}, {"lease_ms"}}, false);
+            CheckFields(t.state_send, "state.send", {{"mode"}, {"profile"}, {"caps"}, {"take"}}, true);
+            CheckFields(t.state_reply, "state.reply", {status}, false);
+            CheckFields(t.key_recv, "key.recv",
+                        {{"usage", false, 0, true}, {"edge"}, {"mods"}, {"seq"}, {"time_ms"}, {"flags"}}, false);
+        }
+
         const json::Value& values = *Obj(o, "values", "values");
         t.status = Ints(values.Get("status"), "values.status");
-        for (const char* s : {"ok", "unsupported", "no-lease", "bad-value", "blocked"}) {
+        // Major 1 calls no-session no-lease (§2): the link uses one word for both.
+        std::vector<const char*> statuses = {"ok", "unsupported", "bad-value", "blocked"};
+        if (v2) statuses.insert(statuses.end(), {"no-session", "presence-needed", "auth-failed"});
+        else statuses.push_back("no-lease");
+        for (const char* s : statuses) {
             if (!t.status.count(s)) throw Bad{std::string("values.status.") + s + " is missing"};
+        }
+        if (!v2) {
+            t.status["no-session"] = t.status["no-lease"];
+            t.status.erase("no-lease");
         }
         t.mode = Ints(values.Get("mode"), "values.mode");
         if (!t.mode.count("muhenkan") || !t.mode.count("henkan")) throw Bad{"values.mode needs muhenkan and henkan"};
@@ -274,7 +435,14 @@ std::optional<Translator> Translator::Parse(std::string_view text, std::string* 
                 t.conflicts.push_back(std::move(conflict));
             }
         }
-        const std::string refused = Refused(t.hello_send, t.state_send, t.match.report_size);
+        // §10: every send template, the ones of pairing too.
+        const std::string refused =
+            Refused({{"hello", &t.hello_send},
+                     {"state", &t.state_send},
+                     {"auth", t.auth_send ? &*t.auth_send : nullptr},
+                     {"pair", t.pair_send ? &*t.pair_send : nullptr},
+                     {"unpair_all", t.unpair_send ? &*t.unpair_send : nullptr}},
+                    t.match.report_size);
         if (!refused.empty()) {
             if (denied) *denied = true;
             throw Bad{refused};
@@ -286,12 +454,19 @@ std::optional<Translator> Translator::Parse(std::string_view text, std::string* 
     }
 }
 
-std::vector<std::uint8_t> Translator::Hello() const {
-    return hello_send.Encode({{"major", kMajor}, {"minor", kMinor}}, static_cast<size_t>(match.report_size))
-        .value_or(std::vector<std::uint8_t>{});
+std::string Translator::ShortName() const {
+    const size_t cut = name.find(" (");
+    return cut == std::string::npos || cut == 0 ? name : name.substr(0, cut);
 }
 
-std::vector<std::uint8_t> Translator::State(const Host& host, const std::set<std::string>& keys) const {
+Bytes Translator::Hello(const Bytes& nh) const {
+    Fields f;
+    f.n = {{"major", static_cast<std::uint32_t>(major)}, {"minor", static_cast<std::uint32_t>(minor)}};
+    if (major == 2) f.raw["nh"] = nh;
+    return hello_send.Encode(f, static_cast<size_t>(match.report_size)).value_or(Bytes{});
+}
+
+Bytes Translator::Plain(const Host& host, const std::set<std::string>& keys) const {
     int mask = 0;
     for (const std::string& k : keys) {
         const auto it = take.find(k);
@@ -299,62 +474,127 @@ std::vector<std::uint8_t> Translator::State(const Host& host, const std::set<std
     }
     const auto m = mode.find(host.mode == Mode::kHenkan ? "henkan" : "muhenkan");
     const int profile = host.profile < 0 ? profile_none : std::min(host.profile, 254);
-    return state_send
-        .Encode({{"mode", m == mode.end() ? 0 : m->second}, {"profile", profile}, {"caps", host.caps ? 1 : 0},
-                 {"take", mask}},
-                static_cast<size_t>(match.report_size))
-        .value_or(std::vector<std::uint8_t>{});
+    return {static_cast<std::uint8_t>(m == mode.end() ? 0 : m->second), static_cast<std::uint8_t>(profile),
+            static_cast<std::uint8_t>(host.caps ? 1 : 0), static_cast<std::uint8_t>(mask)};
 }
 
-std::string Translator::StatusName(std::optional<int> value) const {
+Bytes Translator::State(const Host& host, const std::set<std::string>& keys) const {
+    const Bytes p = Plain(host, keys);
+    return state_send.Encode({{"mode", p[0]}, {"profile", p[1]}, {"caps", p[2]}, {"take", p[3]}},
+                             static_cast<size_t>(match.report_size))
+        .value_or(Bytes{});
+}
+
+Bytes Translator::State(const Bytes& plain, std::uint32_t ctr, const Bytes& tag) const {
+    Fields f;
+    f.n = {{"ctr", ctr}, {"mode", plain[0]}, {"profile", plain[1]}, {"caps", plain[2]}, {"take", plain[3]}};
+    f.raw["tag"] = tag;
+    return state_send.Encode(f, static_cast<size_t>(match.report_size)).value_or(Bytes{});
+}
+
+Bytes Translator::Auth(int slot, const Bytes& tag) const {
+    if (!auth_send) return {};
+    Fields f;
+    f.n["slot"] = static_cast<std::uint32_t>(slot);
+    f.raw["tag"] = tag;
+    return auth_send->Encode(f, static_cast<size_t>(match.report_size)).value_or(Bytes{});
+}
+
+Bytes Translator::Pair(const Bytes& key) const {
+    if (!pair_send) return {};
+    Fields f;
+    f.raw["key"] = key;
+    return pair_send->Encode(f, static_cast<size_t>(match.report_size)).value_or(Bytes{});
+}
+
+Bytes Translator::UnpairAll() const {
+    if (!unpair_send) return {};
+    return unpair_send->Encode(Fields{}, static_cast<size_t>(match.report_size)).value_or(Bytes{});
+}
+
+std::string Translator::StatusName(const Fields& f) const {
+    const auto s = f.n.find("status");
+    if (s == f.n.end()) return "unknown";
     for (const auto& [word, v] : status) {
-        if (value == v) return word;
+        if (static_cast<std::uint32_t>(v) == s->second) return word;
     }
     return "unknown";
 }
 
-Incoming Translator::Read(const std::vector<std::uint8_t>& report) const {
+bool Translator::KeyFrom(int u, int e, int hid, int flags, Incoming* in) const {
+    for (const auto& [code, value] : usage) {
+        if (value != u) continue;
+        if (e != edge.at("down") && e != edge.at("up")) return false;
+        in->kind = Incoming::Kind::kKey;
+        in->code = code;
+        in->down = e == edge.at("down");
+        in->mods.ctrl = (hid & 0x11) != 0;
+        in->mods.shift = (hid & 0x22) != 0;
+        in->mods.alt = (hid & 0x44) != 0;
+        in->mods.meta = (hid & 0x88) != 0;
+        in->dropped = dropped != 0 && (flags & dropped) != 0;
+        return true;
+    }
+    return false;
+}
+
+bool Translator::KeyOf(const Bytes& plain, Incoming* in) const {
+    if (plain.size() < 8) return false;
+    return KeyFrom(plain[0], plain[1], plain[2], plain[7], in);
+}
+
+Incoming Translator::Read(const Bytes& report) const {
     Incoming in;
+    const auto get = [](const Fields& f, const char* name, int fallback = 0) {
+        const auto it = f.n.find(name);
+        return it == f.n.end() ? fallback : static_cast<int>(it->second);
+    };
+    const auto raw = [](const Fields& f, const char* name) {
+        const auto it = f.raw.find(name);
+        return it == f.raw.end() ? Bytes{} : it->second;
+    };
     if (const auto f = key_recv.Decode(report)) {
-        const auto u = f->find("usage");
-        if (u == f->end()) return in;
-        for (const auto& [code, value] : usage) {
-            if (value != u->second) continue;
-            const auto get = [&](const char* name) {
-                const auto it = f->find(name);
-                return it == f->end() ? 0 : it->second;
-            };
-            const int hid = get("mods");
+        in.seq = static_cast<std::uint32_t>(get(*f, "seq"));
+        if (major == 2) {
             in.kind = Incoming::Kind::kKey;
-            in.code = code;
-            in.down = get("edge") == edge.at("down");
-            in.mods.ctrl = (hid & 0x11) != 0;
-            in.mods.shift = (hid & 0x22) != 0;
-            in.mods.alt = (hid & 0x44) != 0;
-            in.mods.meta = (hid & 0x88) != 0;
-            in.seq = get("seq");
-            in.dropped = dropped != 0 && (get("flags") & dropped) != 0;
+            in.enc = raw(*f, "enc");
             return in;
         }
+        Incoming key = in;
+        if (KeyFrom(get(*f, "usage", -1), get(*f, "edge"), get(*f, "mods"), get(*f, "flags"), &key)) return key;
         return in;
     }
     if (const auto f = hello_reply.Decode(report)) {
         in.kind = Incoming::Kind::kHello;
-        const auto s = f->find("status");
-        in.status = StatusName(s == f->end() ? std::nullopt : std::optional<int>(s->second));
-        const auto have = f->find("features");
+        in.status = StatusName(*f);
+        const int have = get(*f, "features");
         for (const auto& [feature, bit] : features) {
-            if (have != f->end() && (have->second & bit)) in.features.insert(feature);
+            if (have & bit) in.features.insert(feature);
         }
-        const auto lease = f->find("lease_ms");
-        in.lease_ms = lease == f->end() ? 3000 : lease->second;
+        in.lease_ms = get(*f, "lease_ms", 3000);
+        in.major = get(*f, "major", major);
+        in.minor = get(*f, "minor", minor);
+        in.nk = raw(*f, "nk");
+        in.nh_echo = raw(*f, "nh_echo");
         return in;
     }
     if (const auto f = state_reply.Decode(report)) {
         in.kind = Incoming::Kind::kState;
-        const auto s = f->find("status");
-        in.status = StatusName(s == f->end() ? std::nullopt : std::optional<int>(s->second));
+        in.status = StatusName(*f);
+        in.enc = raw(*f, "enc");
         return in;
+    }
+    const std::pair<const std::optional<Template>*, Incoming::Kind> more[] = {
+        {&auth_reply, Incoming::Kind::kAuth}, {&pair_reply, Incoming::Kind::kPair}, {&unpair_reply, Incoming::Kind::kUnpair}};
+    for (const auto& [t, kind] : more) {
+        if (!*t) continue;
+        if (const auto f = (*t)->Decode(report)) {
+            in.kind = kind;
+            in.status = StatusName(*f);
+            in.remaining_ms = get(*f, "remaining_ms");
+            in.slot = get(*f, "slot", -1);
+            return in;
+        }
     }
     return in;
 }
@@ -368,7 +608,7 @@ const Translator::Conflict* Translator::Running(const std::set<std::string>& run
     return nullptr;
 }
 
-// --- the lease
+// --- the link
 
 const char* Link::PhaseName(Phase phase) {
     switch (phase) {
@@ -378,9 +618,19 @@ const char* Link::PhaseName(Phase phase) {
         case Phase::kBlocked: return "blocked";
         case Phase::kUnsupported: return "unsupported";
         case Phase::kSilent: return "silent";
+        case Phase::kUnpaired: return "unpaired";
+        case Phase::kPairing: return "pairing";
         case Phase::kError: return "error";
     }
     return "error";
+}
+
+Link::Link(Translator translator, Random random) : Link(std::vector<Translator>{std::move(translator)}, std::move(random)) {}
+
+Link::Link(std::vector<Translator> group, Random random) : group_(std::move(group)), random_(std::move(random)) {
+    // The highest major first (§5); among equals, the order they came in (the files' names).
+    std::stable_sort(group_.begin(), group_.end(), [](const Translator& a, const Translator& b) { return a.major > b.major; });
+    Begin();
 }
 
 void Link::Note(std::string line) {
@@ -394,97 +644,381 @@ std::string Link::TakeNote() {
     return out;
 }
 
-std::set<std::string> Link::WantedTake(const Host& host) const {
-    std::set<std::string> out;
-    if (!features_.count("take")) return out;
-    for (const std::string& k : host.take) {
-        if (translator_.take.count(k)) out.insert(k);
+const Translator* Link::Pairable() const {
+    for (const Translator& t : group_) {
+        if (t.major == 2) return &t;
+    }
+    return nullptr;
+}
+
+// The translators to try, in order: every major-1 one, and a major-2 one only with a key no slot
+// refused (§5).
+std::vector<size_t> Link::Candidates() const {
+    std::vector<size_t> out;
+    for (size_t i = 0; i < group_.size(); ++i) {
+        const Translator& t = group_[i];
+        if (t.major == 1 || (random_ && keys_.count(t.id) && !rejected_.count(t.id))) out.push_back(i);
     }
     return out;
 }
 
-std::optional<std::vector<std::uint8_t>> Link::Tick(std::uint64_t now, const Translator::Conflict* conflict,
-                                                     const Host& host) {
-    const auto sent_since = [&](std::uint64_t ms) { return !last_sent_at_ || now - *last_sent_at_ >= ms; };
-    // §5: a conflicting program runs: no hello, no renewal (the lease runs out by itself).
+void Link::LoseLease() {
+    take_.clear();
+    down_.clear();
+    outstanding_.clear();
+    step_ = Step::kHello;
+    auth_sent_ = false;
+    crypto::Wipe(kmac_.data(), kmac_.size());
+    crypto::Wipe(kenc_.data(), kenc_.size());
+    kmac_.clear();
+    kenc_.clear();
+    last_plain_.reset();
+}
+
+// Starts again from the first translator to try: hello at the next tick.
+void Link::Begin() {
+    LoseLease();
+    const std::vector<size_t> c = Candidates();
+    unanswered_ = 0;
+    slot_try_ = 0;
+    last_sent_at_.reset();
+    if (c.empty()) {
+        // §4: no key for a major-2 keyboard: nothing is sent until the user pairs.
+        for (size_t i = 0; i < group_.size(); ++i) {
+            if (group_[i].major == 2) current_ = i;
+        }
+        phase_ = Phase::kUnpaired;
+        return;
+    }
+    current_ = c.front();
+    phase_ = Phase::kConnecting;
+}
+
+void Link::HelloNow() {
+    LoseLease();
+    phase_ = Phase::kConnecting;
+    last_sent_at_.reset();
+}
+
+// The translator in use can't get a lease: the next one, if the group has one; otherwise a minute
+// of rest, as `phase` (unpaired instead when a major-2 translator lacks a key the keyboard knows),
+// then again from the top.
+void Link::Fail(std::uint64_t now, Phase phase, const std::string& why) {
+    LoseLease();
+    const std::vector<size_t> c = Candidates();
+    // The group's order is the order to try in: the next is the first after this one.
+    const auto next = std::find_if(c.begin(), c.end(), [&](size_t i) { return i > current_; });
+    if (next != c.end()) {
+        Note(translator().id + ": " + why + "; trying " + group_[*next].id);
+        current_ = *next;
+        phase_ = Phase::kConnecting;
+        unanswered_ = 0;
+        slot_try_ = 0;
+        last_sent_at_.reset();
+        return;
+    }
+    const bool unpaired = std::any_of(group_.begin(), group_.end(), [&](const Translator& t) {
+        return t.major == 2 && (!keys_.count(t.id) || rejected_.count(t.id));
+    });
+    if (!c.empty()) current_ = c.front();
+    // §5: a major-2 translator was left out for want of a key the keyboard knows: unpaired.
+    phase_ = unpaired ? Phase::kUnpaired : phase;
+    retry_at_ = now + kAgainMs;
+    unanswered_ = 0;
+    slot_try_ = 0;
+    Note(why + (c.empty() ? "" : "; trying again in a minute"));
+}
+
+void Link::Blocked(std::uint64_t now, const std::string& what) {
+    LoseLease();
+    phase_ = Phase::kBlocked;
+    retry_at_ = now + static_cast<std::uint64_t>(translator().retry_ms);
+    Note(what + " answered blocked (another program used the channel)");
+}
+
+void Link::Heard(std::uint64_t now) {
+    last_heard_ = now;
+    unanswered_ = 0;
+}
+
+void Link::Expire(std::uint64_t now) {
+    outstanding_.erase(std::remove_if(outstanding_.begin(), outstanding_.end(),
+                                      [&](const Request& r) { return now - r.at > kAnswerMs; }),
+                       outstanding_.end());
+}
+
+// The oldest request of `kind` still waiting for its answer is answered. False: there is none.
+bool Link::Consume(Incoming::Kind kind, std::uint64_t now) {
+    Expire(now);
+    for (auto it = outstanding_.begin(); it != outstanding_.end(); ++it) {
+        if (it->kind == kind) {
+            outstanding_.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+int Link::Slot() const {
+    const Translator& t = translator();
+    const auto k = keys_.find(t.id);
+    const int stored = k == keys_.end() ? 0 : k->second.slot;
+    if (slot_try_ == 0) return stored;
+    // Then the others in order, one hello each (§4).
+    size_t n = 0;
+    for (int s = 0; s < t.security.slots; ++s) {
+        if (s == stored) continue;
+        if (++n == slot_try_) return s;
+    }
+    return stored;
+}
+
+std::set<std::string> Link::WantedTake(const Host& host) const {
+    std::set<std::string> out;
+    if (!features_.count("take")) return out;
+    for (const std::string& k : host.take) {
+        if (translator().take.count(k)) out.insert(k);
+    }
+    return out;
+}
+
+void Link::SetKey(const std::string& id, std::optional<PairKey> key) {
+    const auto it = keys_.find(id);
+    if (key ? it != keys_.end() && it->second == *key : it == keys_.end()) return;
+    if (key) keys_[id] = *key;
+    else keys_.erase(id);
+    rejected_.erase(id);
+    if (pair_) return;  // a pairing starts again by itself when it ends
+    const bool on_it = translator().id == id && translator().major == 2;
+    if (!key && on_it && phase_ != Phase::kConflict) {
+        Note("no key for " + id + " any more: letting the lease run out");
+        Begin();
+    } else if (key && phase_ != Phase::kHeld && phase_ != Phase::kConflict) {
+        Begin();
+    }
+}
+
+bool Link::StartPair(std::uint64_t now, bool erase) {
+    const Translator* t = Pairable();
+    if (!t || !random_ || pair_ || phase_ == Phase::kConflict) return false;
+    PairRun run;
+    run.erase = erase;
+    run.started = now;
+    if (!erase) {
+        // §3: a new K from the secure source; never all zeros (the keyboard refuses that).
+        run.key.assign(32, 0);
+        bool zero = true;
+        for (int tries = 0; zero && tries < 4; ++tries) {
+            if (!random_(run.key.data(), run.key.size())) return false;
+            zero = std::all_of(run.key.begin(), run.key.end(), [](std::uint8_t b) { return b == 0; });
+        }
+        if (zero) return false;
+    }
+    LoseLease();
+    current_ = static_cast<size_t>(t - group_.data());
+    phase_ = Phase::kPairing;
+    pair_ = std::move(run);
+    Note(erase ? "erasing every pairing on the keyboard" : "pairing");
+    return true;
+}
+
+void Link::FinishPair(PairResult::Outcome outcome, const std::string& status) {
+    PairResult r;
+    r.outcome = outcome;
+    r.erase = pair_->erase;
+    r.translator = translator().id;
+    r.status = status;
+    crypto::Wipe(pair_->key.data(), pair_->key.size());
+    pair_.reset();
+    pair_result_ = std::move(r);
+}
+
+std::optional<Link::PairResult> Link::TakePairResult() {
+    std::optional<PairResult> out;
+    out.swap(pair_result_);
+    return out;
+}
+
+std::optional<Bytes> Link::PairTick(std::uint64_t now) {
+    if (now - pair_->started >= kPairForMs) {
+        Note("not confirmed within 60 s");
+        FinishPair(PairResult::Outcome::kTimeout);
+        Begin();
+        return std::nullopt;
+    }
+    if (pair_->last_sent && now - *pair_->last_sent < kPairEveryMs) return std::nullopt;
+    const Translator& t = translator();
+    Bytes r = pair_->erase ? t.UnpairAll() : t.Pair(pair_->key);
+    if (r.empty()) return std::nullopt;
+    pair_->last_sent = now;
+    outstanding_.push_back({pair_->erase ? Incoming::Kind::kUnpair : Incoming::Kind::kPair, now, 0, {}});
+    return r;
+}
+
+std::optional<Bytes> Link::Tick(std::uint64_t now, const Translator::Conflict* conflict, const Host& host) {
+    Expire(now);
+    // §7: a conflicting program runs: no hello, no renewal (the lease runs out by itself).
     if (conflict) {
+        if (pair_) {
+            FinishPair(PairResult::Outcome::kConflict);
+            pair_result_->conflict = conflict->name;
+        }
         if (phase_ != Phase::kConflict || conflict_ != conflict->id) {
+            LoseLease();
             phase_ = Phase::kConflict;
             conflict_ = conflict->id;
-            take_.clear();
-            down_.clear();
             Note(conflict->name + " is running; link paused");
         }
         return std::nullopt;
     }
     if (phase_ == Phase::kConflict) {
-        phase_ = Phase::kConnecting;
         conflict_.clear();
-        last_sent_at_.reset();
-        unanswered_ = 0;
+        Begin();
         Note("the conflicting program quit; connecting again");
     }
+    if (pair_) return PairTick(now);
     switch (phase_) {
+        case Phase::kUnpaired:
+            // Nothing is sent to a keyboard bada has no key for; a major-1 translator of the
+            // group is tried again after a while.
+            if (Candidates().empty() || now < retry_at_) return std::nullopt;
+            Begin();
+            return Connect(now, host);
         case Phase::kUnsupported:
         case Phase::kError:
-        case Phase::kConflict:
-            return std::nullopt;
+            if (now < retry_at_) return std::nullopt;
+            Begin();
+            return Connect(now, host);
         case Phase::kBlocked:
         case Phase::kSilent:
             if (now < retry_at_) return std::nullopt;
-            [[fallthrough]];
-        case Phase::kConnecting: {
-            // hello, again every second until it is answered; a keyboard that never answers (a
-            // stock firmware with the same ids) is left alone for a minute after five tries.
-            if (unanswered_ >= 5) {
-                if (phase_ != Phase::kSilent) Note("no answer to hello; trying again in a minute");
-                phase_ = Phase::kSilent;
-                unanswered_ = 0;
-                retry_at_ = now + 60000;
-                return std::nullopt;
-            }
-            if (!sent_since(1000)) return std::nullopt;
-            std::vector<std::uint8_t> r = translator_.Hello();
-            if (r.empty()) return std::nullopt;
-            ++unanswered_;
-            last_sent_ = r;
-            last_sent_at_ = now;
-            return r;
-        }
-        case Phase::kHeld: {
-            // §3: a link that hears nothing from the keyboard takes nothing. Its replies come every
-            // renewal; two seconds of silence and the renewals stop, so the lease runs out and the
-            // keyboard gives the keys back to the system.
-            if (now - last_heard_ > 2000) {
-                Note("the keyboard went quiet; letting the lease run out");
-                phase_ = Phase::kConnecting;
-                take_.clear();
-                down_.clear();
-                last_sent_at_ = now;  // the next hello after a second
-                unanswered_ = 0;
-                return std::nullopt;
-            }
-            take_ = WantedTake(host);
-            std::vector<std::uint8_t> r = translator_.State(host, take_);
-            if (r.empty()) return std::nullopt;
-            // Every third of the lease, and at once when the state changed (§3).
-            if (last_sent_ != r || sent_since(static_cast<std::uint64_t>(lease_ms_ / 3))) {
-                last_sent_ = r;
-                last_sent_at_ = now;
-                return r;
-            }
+            HelloNow();
+            unanswered_ = 0;
+            return Connect(now, host);
+        case Phase::kConnecting:
+            return Connect(now, host);
+        case Phase::kHeld:
+            return Renew(now, host);
+        case Phase::kConflict:
+        case Phase::kPairing:
             return std::nullopt;
-        }
     }
     return std::nullopt;
 }
 
-std::optional<Link::Key> Link::Received(std::uint64_t now, const std::vector<std::uint8_t>& report) {
-    const Incoming in = translator_.Read(report);
-    if (in.kind != Incoming::Kind::kOther) {
-        last_heard_ = now;
-        unanswered_ = 0;
+std::optional<Bytes> Link::Connect(std::uint64_t now, const Host& host) {
+    const auto sent_since = [&](std::uint64_t ms) { return !last_sent_at_ || now - *last_sent_at_ >= ms; };
+    if (V2() && step_ == Step::kSession) return Renew(now, host);
+    if (V2() && step_ == Step::kAuth) {
+        if (auth_sent_) {
+            // An auth with no answer within a second: hello again.
+            if (std::none_of(outstanding_.begin(), outstanding_.end(),
+                             [](const Request& r) { return r.kind == Incoming::Kind::kAuth; })) {
+                step_ = Step::kHello;
+            } else {
+                return std::nullopt;
+            }
+        } else {
+            const Translator& t = translator();
+            const PairKey& k = keys_.at(t.id);
+            const crypto::Digest tag = crypto::Hmac(k.key, {Text("tide-auth"), nk_, nh_});
+            Bytes r = t.Auth(Slot(), Cut(tag, 16));
+            if (r.empty()) return std::nullopt;
+            auth_sent_ = true;
+            outstanding_.push_back({Incoming::Kind::kAuth, now, 0, {}});
+            last_sent_at_ = now;
+            return r;
+        }
     }
+    // hello, again every second until it is answered; a keyboard that never answers (a stock
+    // firmware with the same ids) is left alone for a minute after five tries.
+    if (unanswered_ >= 5) {
+        Fail(now, Phase::kSilent, "no answer to hello");
+        if (phase_ != Phase::kConnecting) return std::nullopt;
+    }
+    if (!sent_since(1000)) return std::nullopt;
+    Bytes r;
+    if (V2()) {
+        nh_.assign(16, 0);
+        if (!random_ || !random_(nh_.data(), nh_.size())) {
+            Note("no randomness for the challenge");
+            return std::nullopt;
+        }
+        r = translator().Hello(nh_);
+        foreign_hello_ = false;
+        outstanding_.erase(std::remove_if(outstanding_.begin(), outstanding_.end(),
+                                          [](const Request& q) { return q.kind == Incoming::Kind::kHello; }),
+                           outstanding_.end());
+        outstanding_.push_back({Incoming::Kind::kHello, now, 0, {}});
+    } else {
+        r = translator().Hello();
+    }
+    if (r.empty()) return std::nullopt;
+    ++unanswered_;
+    last_sent_at_ = now;
+    return r;
+}
+
+std::optional<Bytes> Link::Renew(std::uint64_t now, const Host& host) {
+    const auto sent_since = [&](std::uint64_t ms) { return !last_sent_at_ || now - *last_sent_at_ >= ms; };
+    // §5: a link that hears nothing from the keyboard takes nothing. Its replies come every
+    // renewal; two seconds of silence and the renewals stop, so the lease runs out and the
+    // keyboard gives the keys back to the system.
+    if (now - last_heard_ > kQuietMs) {
+        Note("the keyboard went quiet; letting the lease run out");
+        HelloNow();
+        last_sent_at_ = now;  // the next hello after a second
+        unanswered_ = 0;
+        return std::nullopt;
+    }
+    // On major 2 nothing is taken before a state reply proved the keyboard holds K (§4): a key
+    // taken before then would be lost.
+    take_ = phase_ == Phase::kHeld ? WantedTake(host) : std::set<std::string>{};
+    const Translator& t = translator();
+    const Bytes plain = t.Plain(host, take_);
+    // At least every third of the lease and every second, and at once when the state changed (§5).
+    const std::uint64_t every = std::min<std::uint64_t>(static_cast<std::uint64_t>(lease_ms_ / 3), 1000);
+    if (last_plain_ == plain && !sent_since(every)) return std::nullopt;
+    Bytes r;
+    if (V2()) {
+        const std::uint32_t ctr = ctr_ + 1;
+        Bytes body = {0x03};
+        const Bytes c = Le32(ctr);
+        body.insert(body.end(), c.begin(), c.end());
+        body.insert(body.end(), plain.begin(), plain.end());
+        r = t.State(plain, ctr, Cut(crypto::Hmac(kmac_, {body}), 12));
+        if (r.empty()) return std::nullopt;
+        ctr_ = ctr;
+        outstanding_.push_back({Incoming::Kind::kState, now, ctr, plain});
+    } else {
+        r = t.State(host, take_);
+        if (r.empty()) return std::nullopt;
+    }
+    last_plain_ = plain;
+    last_sent_at_ = now;
+    return r;
+}
+
+std::optional<Link::Key> Link::Received(std::uint64_t now, const Bytes& report) {
+    Incoming in = translator().Read(report);
+    if (V2() || pair_) return ReceivedV2(now, std::move(in));
+    return ReceivedV1(now, in);
+}
+
+std::optional<Link::Key> Link::RunKey(const Incoming& in) {
+    if (in.dropped) Note("events were dropped");
+    // A key bada doesn't take reaches the system too, and is read there: only taken keys run.
+    if (in.down) {
+        if (phase_ != Phase::kHeld || !take_.count(in.code)) return std::nullopt;
+        down_.insert(in.code);
+        return Key{in.code, true, in.mods};
+    }
+    if (down_.erase(in.code)) return Key{in.code, false, in.mods};
+    return std::nullopt;
+}
+
+std::optional<Link::Key> Link::ReceivedV1(std::uint64_t now, const Incoming& in) {
+    if (in.kind != Incoming::Kind::kOther) Heard(now);
     switch (in.kind) {
         case Incoming::Kind::kHello:
             if (phase_ == Phase::kConflict) return std::nullopt;
@@ -496,41 +1030,186 @@ std::optional<Link::Key> Link::Received(std::uint64_t now, const std::vector<std
                 }
                 phase_ = Phase::kHeld;
                 features_ = in.features;
+                version_ = std::to_string(in.major) + "." + std::to_string(in.minor);
                 lease_ms_ = in.lease_ms > 0 ? in.lease_ms : 3000;
-                last_sent_.reset();  // the state goes at the next tick
+                last_plain_.reset();  // the state goes at the next tick
             } else if (in.status == "blocked") {
-                phase_ = Phase::kBlocked;
-                retry_at_ = now + static_cast<std::uint64_t>(translator_.retry_ms);
-                take_.clear();
-                Note("blocked (another program used the channel)");
+                Blocked(now, "hello");
             } else if (in.status == "unsupported") {
-                phase_ = Phase::kUnsupported;
-                Note("the keyboard speaks another tide major");
+                Fail(now, Phase::kUnsupported, "the keyboard speaks another tide major");
             } else {
-                phase_ = Phase::kError;
-                Note("hello answered " + in.status);
+                Fail(now, Phase::kError, "hello answered " + in.status);
             }
             return std::nullopt;
         case Incoming::Kind::kState:
-            if (in.status == "no-lease" && phase_ == Phase::kHeld) {
+            if (in.status == "no-session" && phase_ == Phase::kHeld) {
                 // The lease ran out (the keyboard was busy, or the PC slept): start again.
-                phase_ = Phase::kConnecting;
-                take_.clear();
-                down_.clear();
-                last_sent_at_.reset();
+                HelloNow();
                 Note("the lease ran out; connecting again");
             }
             return std::nullopt;
         case Incoming::Kind::kKey:
-            if (in.dropped) Note("events were dropped");
-            // A key bada doesn't take reaches the system too, and is read there: only taken keys run.
-            if (in.down) {
-                if (phase_ != Phase::kHeld || !take_.count(in.code)) return std::nullopt;
-                down_.insert(in.code);
-                return Key{in.code, true, in.mods};
-            }
-            if (down_.erase(in.code)) return Key{in.code, false, in.mods};
+            return RunKey(in);
+        default:
             return std::nullopt;
+    }
+}
+
+std::optional<Link::Key> Link::ReceivedV2(std::uint64_t now, Incoming in) {
+    if (phase_ == Phase::kConflict) return std::nullopt;
+    const Translator& t = translator();
+    switch (in.kind) {
+        case Incoming::Kind::kHello: {
+            if (pair_) return std::nullopt;
+            const bool waiting = std::any_of(outstanding_.begin(), outstanding_.end(),
+                                             [](const Request& r) { return r.kind == Incoming::Kind::kHello; });
+            if (in.status == "ok") {
+                const bool ours = in.nh_echo.size() == 4 && nh_.size() >= 4 &&
+                                  crypto::Equal(in.nh_echo.data(), nh_.data(), 4);
+                if (!ours) {
+                    // §4: an answer to someone else's challenge, which replaced ours on the keyboard.
+                    if (waiting || step_ == Step::kAuth) foreign_hello_ = true;
+                    return std::nullopt;
+                }
+                if (step_ != Step::kHello || !Consume(Incoming::Kind::kHello, now)) return std::nullopt;
+                Heard(now);
+                features_ = in.features;
+                version_ = std::to_string(in.major) + "." + std::to_string(in.minor);
+                lease_ms_ = in.lease_ms > 0 ? in.lease_ms : 3000;
+                nk_ = in.nk;
+                step_ = Step::kAuth;
+                auth_sent_ = false;
+                last_sent_at_.reset();  // auth at the next tick
+                return std::nullopt;
+            }
+            if (step_ != Step::kHello || !Consume(Incoming::Kind::kHello, now)) return std::nullopt;
+            Heard(now);
+            if (in.status == "blocked") Blocked(now, "hello");
+            else if (in.status == "unsupported") Fail(now, Phase::kUnsupported, "the keyboard speaks another tide major");
+            else Fail(now, Phase::kError, "hello answered " + in.status);
+            return std::nullopt;
+        }
+        case Incoming::Kind::kAuth: {
+            if (pair_ || step_ != Step::kAuth || !Consume(Incoming::Kind::kAuth, now)) return std::nullopt;
+            Heard(now);
+            if (in.status == "ok") {
+                const PairKey& k = keys_.at(t.id);
+                kmac_ = Cut(crypto::Hmac(k.key, {Text("tide-mac"), nk_, nh_}), 32);
+                kenc_ = Cut(crypto::Hmac(k.key, {Text("tide-enc"), nk_, nh_}), 32);
+                const int slot = Slot();
+                if (slot != k.slot) {
+                    Note("the key is in slot " + std::to_string(slot));
+                    keys_[t.id].slot = slot;
+                }
+                slot_try_ = 0;
+                ctr_ = 0;
+                last_seq_ = -1;
+                if (in.remaining_ms > 0) lease_ms_ = in.remaining_ms;
+                step_ = Step::kSession;
+                last_plain_.reset();
+                last_sent_at_.reset();  // the first state at the next tick
+                return std::nullopt;
+            }
+            if (in.status == "auth-failed") {
+                if (foreign_hello_) {
+                    // Someone else's hello replaced the challenge: start again (§4).
+                    HelloNow();
+                    return std::nullopt;
+                }
+                if (++slot_try_ >= static_cast<size_t>(t.security.slots)) {
+                    rejected_.insert(t.id);
+                    Fail(now, Phase::kUnpaired, "no slot of the keyboard knows bada's key (its pairings were erased?)");
+                    return std::nullopt;
+                }
+                HelloNow();
+                return std::nullopt;
+            }
+            if (in.status == "no-session") HelloNow();
+            else if (in.status == "blocked") Blocked(now, "auth");
+            else if (in.status == "unsupported") Fail(now, Phase::kUnsupported, "the keyboard doesn't know auth");
+            else Fail(now, Phase::kError, "auth answered " + in.status);
+            return std::nullopt;
+        }
+        case Incoming::Kind::kState: {
+            if (pair_ || step_ != Step::kSession) return std::nullopt;
+            Expire(now);
+            if (in.status == "ok") {
+                // §4: the reply must decrypt to a state this harness sent; another is someone else's.
+                for (auto it = outstanding_.begin(); it != outstanding_.end(); ++it) {
+                    if (it->kind != Incoming::Kind::kState || in.enc.size() < 6) continue;
+                    const Bytes plain = crypto::ChaCha20(kenc_.data(), Nonce('R', it->ctr).data(), 0, in.enc);
+                    if (!crypto::Equal(plain.data(), it->plain.data(), 4)) continue;
+                    outstanding_.erase(it);
+                    Heard(now);
+                    if (phase_ != Phase::kHeld) {
+                        std::string list;
+                        for (const std::string& f : features_) list += (list.empty() ? "" : ", ") + f;
+                        Note("lease held, paired (" + list + ", " + std::to_string(lease_ms_) + " ms)");
+                        phase_ = Phase::kHeld;
+                        last_plain_.reset();  // what to take goes at the next tick
+                    }
+                    return std::nullopt;
+                }
+                return std::nullopt;
+            }
+            if (!Consume(Incoming::Kind::kState, now)) return std::nullopt;
+            Heard(now);
+            if (in.status == "no-session") {
+                Note("the lease ran out; connecting again");
+                HelloNow();
+            } else if (in.status == "auth-failed") {
+                Note("another harness took the keyboard; connecting again");
+                HelloNow();
+            } else if (in.status == "blocked") {
+                Blocked(now, "state");
+            } else if (in.status == "unsupported") {
+                Fail(now, Phase::kUnsupported, "the keyboard doesn't know state");
+            } else {
+                Fail(now, Phase::kError, "state answered " + in.status);
+            }
+            return std::nullopt;
+        }
+        case Incoming::Kind::kKey: {
+            // §4: only while held, only a seq above the last one used, only what decrypts to a key.
+            if (pair_ || phase_ != Phase::kHeld || kenc_.size() != 32 || in.enc.size() < 8) return std::nullopt;
+            if (static_cast<std::int64_t>(in.seq) <= last_seq_) return std::nullopt;
+            const Bytes plain = crypto::ChaCha20(kenc_.data(), Nonce('E', in.seq).data(), 0, in.enc);
+            if (!t.KeyOf(plain, &in)) return std::nullopt;
+            last_seq_ = in.seq;
+            Heard(now);
+            return RunKey(in);
+        }
+        case Incoming::Kind::kPair:
+        case Incoming::Kind::kUnpair: {
+            if (!pair_ || pair_->erase != (in.kind == Incoming::Kind::kUnpair) || !Consume(in.kind, now)) {
+                return std::nullopt;
+            }
+            if (in.status == "presence-needed") return std::nullopt;  // asked again every 500 ms
+            using Outcome = PairResult::Outcome;
+            if (in.status == "ok") {
+                const bool erase = pair_->erase;
+                const PairKey key{in.slot, pair_->key};
+                FinishPair(Outcome::kOk);
+                if (erase) {
+                    keys_.erase(t.id);
+                    Note("every pairing on the keyboard is erased");
+                } else {
+                    pair_result_->key = key;
+                    keys_[t.id] = key;
+                    Note("paired, slot " + std::to_string(in.slot));
+                }
+                rejected_.erase(t.id);
+            } else if (in.status == "bad-value") {
+                FinishPair(pair_->erase ? Outcome::kOther : Outcome::kFull, in.status);
+            } else if (in.status == "blocked") {
+                FinishPair(Outcome::kBlocked, in.status);
+            } else {
+                FinishPair(Outcome::kOther, in.status);
+            }
+            if (pair_result_->outcome != Outcome::kOk) Note("pairing ended: " + in.status);
+            Begin();
+            return std::nullopt;
+        }
         case Incoming::Kind::kOther:
             return std::nullopt;
     }
@@ -538,16 +1217,20 @@ std::optional<Link::Key> Link::Received(std::uint64_t now, const std::vector<std
 }
 
 json::Value Link::Published() const {
+    const Translator& t = translator();
     json::Value v = json::Object();
-    v.Set("translator", json::Str(translator_.id));
+    v.Set("translator", json::Str(t.id));
     v.Set("state", json::Str(PhaseName(phase_)));
-    v.Set("version", json::Str(std::to_string(kMajor) + "." + std::to_string(kMinor)));
+    v.Set("version", json::Str(version_.empty() ? std::to_string(t.major) + "." + std::to_string(t.minor) : version_));
     json::Value features = json::Array();
     for (const std::string& f : features_) features.Push(json::Str(f));
     v.Set("features", std::move(features));
     json::Value take = json::Array();
     for (const std::string& k : take_) take.Push(json::Str(k));
     v.Set("take", std::move(take));
+    const bool paired = std::any_of(group_.begin(), group_.end(),
+                                    [&](const Translator& g) { return g.major == 2 && keys_.count(g.id); });
+    v.Set("paired", json::Bool(paired));
     v.Set("conflict", conflict_.empty() ? json::Null() : json::Str(conflict_));
     return v;
 }

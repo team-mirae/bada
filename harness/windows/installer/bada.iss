@@ -69,8 +69,9 @@ FinishedLabel=Restart the apps that were open: they keep the old version, or non
 ; The engine is inside the DLL.
 Source: "{#Build}\x64\bada-tsf.dll"; DestDir: "{app}\x64"; Flags: ignoreversion
 Source: "{#Build}\x86\bada-tsf.dll"; DestDir: "{app}\x86"; Flags: ignoreversion
-; bada-tide's helper (docs/bada-tide-v1.md), started by the text service while the settings folder
-; has a translator in tide\. One for both: the 32-bit text service starts the 64-bit one.
+; bada-tide's helper (docs/bada-tide-v2.md), started by the text service while the settings folder
+; has a translator in tide\. One for both: the 32-bit text service starts the 64-bit one. Its pairing
+; keys, in %LOCALAPPDATA%\bada\tide-keys\, are the user's and stay when bada is uninstalled.
 Source: "{#Build}\x64\bada-tide.exe"; DestDir: "{app}\x64"; Flags: ignoreversion
 ; The engine's data, for both: each file is the buffer of its name, mapped by the text service.
 Source: "{#Build}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion

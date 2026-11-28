@@ -1152,7 +1152,7 @@ void TestStateBlock() {
           "an empty text publishes nothing");
 }
 
-// bada-tide's status, as the helper published it, in the state (bada-tide §8): `harness.tide` and
+// bada-tide's status, as the helper published it, in the state (bada-tide §9): `harness.tide` and
 // the translators' problems. A session with no tide hook has no `tide` at all.
 void TestTideState() {
     {

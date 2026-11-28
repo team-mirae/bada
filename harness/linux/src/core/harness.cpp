@@ -383,7 +383,7 @@ std::string Session::State(const Reply* last, const ContextInfo* info) const {
         item.Set("message", json::Str(p.message)).Set("level", json::Str(p.level));
         list.Push(std::move(item));
     }
-    // bada-tide (its §8): the keyboards linked now, and the translators that weren't used.
+    // bada-tide (its §9): the keyboards linked now, and the translators that weren't used.
     if (options_.tide) {
         json::Value links = json::Array();
         if (const auto status = json::Parse(options_.tide())) {

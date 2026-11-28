@@ -11,6 +11,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <vector>
 
 #include <glib-unix.h>
 #include <ibus.h>
@@ -31,6 +32,9 @@ constexpr const char* kEngineName = "bada";
 bada::Session* g_session = nullptr;
 bada::TideHub* g_tide = nullptr;
 bool g_caps = false;  // the lock, as the last key had it
+// bada-tide's pairing (§3): the keyboards the menu shows, and its last message.
+std::vector<bada::TideHub::Keyboard> g_keyboards;
+std::string g_tide_message;
 
 // --- the engine object
 
@@ -40,6 +44,7 @@ struct BadaEngine {
     std::set<unsigned>* down;  // keys held (to tell a repeat)
     IBusPropList* props;
     IBusProperty* mode_prop;
+    IBusProperty* tide_prop;  // the keyboards to pair, a menu
     gboolean secure;
 };
 
@@ -55,6 +60,7 @@ G_DEFINE_TYPE(BadaEngine, bada_engine, IBUS_TYPE_ENGINE)
 // The engine whose input context has focus, or nullptr: bada-tide takes keys only while there is one.
 BadaEngine* g_focused = nullptr;
 void SyncTide();
+void ShowTide(BadaEngine* e);
 
 bada::ContextInfo InfoOf(BadaEngine* e) {
     bada::ContextInfo info;
@@ -230,6 +236,7 @@ gboolean ProcessKey(IBusEngine* engine, guint keyval, guint keycode, guint state
 
 void FocusIn(IBusEngine* engine) {
     BadaEngine* e = BADA_ENGINE(engine);
+    ShowTide(e);
     ibus_engine_register_properties(engine, e->props);
     // ibus-daemon sends a context's surrounding text only after the engine asked for it once.
     if (engine->client_capabilities & IBUS_CAP_SURROUNDING_TEXT) {
@@ -293,10 +300,19 @@ void SetContentType(IBusEngine* engine, guint purpose, guint hints) {
     e->secure = secure;
 }
 
-// A click on the indicator switches mode.
+// A click on the indicator switches mode; one in the keyboards' menu pairs, erases or forgets.
 void PropertyActivate(IBusEngine* engine, const gchar* name, guint) {
     BadaEngine* e = BADA_ENGINE(engine);
-    if (std::strcmp(name, "InputMode") != 0) return;
+    const std::string what = name;
+    using Run = void (bada::TideHub::*)(const std::string&);
+    for (const auto& [prefix, run] : {std::pair<std::string, Run>{"tide.pair.", &bada::TideHub::Pair},
+                                      {"tide.erase.", &bada::TideHub::UnpairAll},
+                                      {"tide.forget.", &bada::TideHub::Forget}}) {
+        if (what.rfind(prefix, 0) != 0) continue;
+        if (g_tide) (g_tide->*run)(what.substr(prefix.size()));
+        return;
+    }
+    if (what != "InputMode") return;
     Field field(engine);
     e->context->Toggle(field, InfoOf(e));
     ShowMode(e);
@@ -322,6 +338,11 @@ void bada_engine_init(BadaEngine* e) {
                                      nullptr);
     g_object_ref_sink(e->mode_prop);
     ibus_prop_list_append(e->props, e->mode_prop);
+    e->tide_prop = ibus_property_new("Tide", PROP_TYPE_MENU, ibus_text_new_from_static_string("Keyboards"), nullptr,
+                                     ibus_text_new_from_static_string("bada-tide: pair a keyboard"), TRUE, FALSE,
+                                     PROP_STATE_UNCHECKED, nullptr);
+    g_object_ref_sink(e->tide_prop);
+    ibus_prop_list_append(e->props, e->tide_prop);
 }
 
 void Destroy(IBusObject* object) {
@@ -335,6 +356,7 @@ void Destroy(IBusObject* object) {
     delete e->down;
     e->down = nullptr;
     g_clear_object(&e->mode_prop);
+    g_clear_object(&e->tide_prop);
     g_clear_object(&e->props);
     IBUS_OBJECT_CLASS(bada_engine_parent_class)->destroy(object);
 }
@@ -362,7 +384,7 @@ gboolean SettingsChanged(gint, GIOCondition, gpointer) {
     return G_SOURCE_CONTINUE;
 }
 
-// --- bada-tide (docs/bada-tide-v1.md; src/common/tide_hub.h)
+// --- bada-tide (docs/bada-tide-v2.md; src/common/tide_hub.h)
 
 // Tells the hub the harness's state (bada-tide §2). It takes the language keys the key table binds,
 // never Caps Lock, whose lock is the system's, and only while bada has a field in focus.
@@ -406,11 +428,55 @@ void TideKey(const bada::tide::Link::Key& event) {
     SyncTide();
 }
 
-// The links changed: the state says so (`harness.tide`).
+// The keyboards' menu (bada-tide §3): for each major-2 translator in the settings folder, Pair and
+// Erase All Pairings while one of its keyboards is connected, Forget while bada has its key, and the
+// last pairing's message. Hidden when there is nothing to pair.
+void ShowTide(BadaEngine* e) {
+    IBusPropList* list = ibus_prop_list_new();
+    auto add = [&](const std::string& key, const std::string& label, bool sensitive) {
+        IBusProperty* p = ibus_property_new(key.c_str(), PROP_TYPE_NORMAL, ibus_text_new_from_string(label.c_str()),
+                                            nullptr, nullptr, sensitive, TRUE, PROP_STATE_UNCHECKED, nullptr);
+        ibus_prop_list_append(list, p);
+    };
+    bool any = false;
+    for (const bada::TideHub::Keyboard& k : g_keyboards) {
+        if (k.connected) {
+            add("tide.pair." + k.translator, "Pair Keyboard (" + k.name + ")\xE2\x80\xA6", !k.busy);
+            add("tide.erase." + k.translator, "Erase All Pairings on " + k.name + "\xE2\x80\xA6", !k.busy);
+        }
+        if (k.paired) add("tide.forget." + k.translator, "Forget " + k.name, !k.busy);
+        any = any || k.connected || k.paired;
+    }
+    if (!g_tide_message.empty()) add("tide.message", g_tide_message, false);
+    ibus_property_set_sub_props(e->tide_prop, list);
+    ibus_property_set_visible(e->tide_prop, any || !g_tide_message.empty());
+    ibus_property_set_tooltip(e->tide_prop, ibus_text_new_from_string(
+                                                g_tide_message.empty() ? "bada-tide: pair a keyboard" : g_tide_message.c_str()));
+}
+
+// The links changed: the state says so (`harness.tide`), and the menu has what can be paired.
 void TideStatusChanged() {
     if (!g_session) return;
+    if (g_tide && g_tide->Keyboards() != g_keyboards) {
+        g_keyboards = g_tide->Keyboards();
+        if (g_focused) {
+            ShowTide(g_focused);
+            ibus_engine_register_properties(IBUS_ENGINE(g_focused), g_focused->props);
+        }
+    }
     if (g_focused) g_focused->context->Publish(InfoOf(g_focused));
     else g_session->PublishIdle();
+}
+
+// A pairing's message: the auxiliary text of the field in focus, and the last row of the menu.
+void TideSay(const std::string& message, bool) {
+    std::fprintf(stderr, "ibus-engine-bada: %s\n", message.c_str());
+    g_tide_message = message;
+    if (!g_focused) return;
+    IBusEngine* engine = IBUS_ENGINE(g_focused);
+    ibus_engine_update_auxiliary_text(engine, ibus_text_new_from_string(message.c_str()), TRUE);
+    ShowTide(g_focused);
+    ibus_engine_register_properties(engine, g_focused->props);
 }
 
 gboolean TideReady(gint, GIOCondition, gpointer) {
@@ -457,9 +523,11 @@ int main(int argc, char** argv) {
     tide_options.log = [](const std::string& line) { std::fprintf(stderr, "ibus-engine-bada: %s\n", line.c_str()); };
     tide_options.key = TideKey;
     tide_options.changed = TideStatusChanged;
+    tide_options.pairing = TideSay;
     std::unique_ptr<bada::TideHub> tide = std::make_unique<bada::TideHub>(std::move(tide_options));
     if (tide->fd() >= 0) {
         g_tide = tide.get();
+        g_keyboards = tide->Keyboards();
         g_unix_fd_add(tide->fd(), G_IO_IN, TideReady, nullptr);
     }
 

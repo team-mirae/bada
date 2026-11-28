@@ -499,48 +499,384 @@ do {
           && !FolderWatcher.isNotSettings("/x/bada/layouts/mine.json") && !FolderWatcher.isNotSettings("/x/bada/dictionary.json"), "which files are settings")
 }
 
-// MARK: bada-tide (docs/bada-tide-v1.md): the translator, its templates and the deny list
+// MARK: bada-tide (docs/bada-tide-v2.md): translators, templates, the deny list, the crypto, the link
 
+func hex(_ s: String) -> [UInt8] {
+    let c = Array(s.replacingOccurrences(of: " ", with: ""))
+    return stride(from: 0, to: c.count, by: 2).map { UInt8(String(c[$0...$0 + 1]), radix: 16)! }
+}
+let tideRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../..").standardized
+func tideFile(_ path: String) -> Data { try! Data(contentsOf: tideRoot.appendingPathComponent(path)) }
+func tideEdit(_ data: Data, _ edit: (inout [String: Any]) -> Void) -> Data {
+    var o = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+    edit(&o)
+    return try! JSONSerialization.data(withJSONObject: o)
+}
+func tidePad(_ b: [UInt8]) -> [UInt8] { b + [UInt8](repeating: 0, count: 64 - b.count) }
+
+// Major 1 (bada-tide v1), as before.
 do {
-    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../../docs/schemas/examples/tide-translator.json").standardized
-    let example = try! Data(contentsOf: root)
-    let t = try! TideTranslator(json: example)
-    check(t.id == "ikarosu" && t.match.reportSize == 64 && t.conflicts.first?.bundleIDs == ["jp.co.pfu.hhkb-keymap-tool"], "tide: the example translator reads")
-    let hello = t.hello(size: 64)!
-    check(hello.count == 64 && Array(hello[0..<7]) == [0xAA, 0xAA, 0xF1, 0x01, 0x02, 1, 0] && hello[7...].allSatisfy { $0 == 0 }, "tide: hello is the template, padded")
-    let state = t.state(mode: .henkan, profile: 1, caps: true, take: ["KanaMode", "Lang1"], size: 64)!
-    check(Array(state[0..<9]) == [0xAA, 0xAA, 0xF1, 0x02, 0x04, 1, 1, 1, 0x28], "tide: state carries mode, profile, caps and the take mask")
-    check(t.state(mode: .muhenkan, profile: nil, caps: false, take: [], size: 64)![6] == 255, "tide: no profile is profile_none")
-    var reply = [UInt8](repeating: 0, count: 64)
-    reply[0...10] = [0x55, 0x55, 0xF1, 0, 0x01, 0x06, 1, 0, 0x11, 0xB8, 0x0B]
-    check(t.read(reply) == .hello(status: "ok", features: ["keys", "take"], leaseMs: 3000), "tide: hello reply: status, features, lease")
+    let v1 = tideFile("tide/ikarosu-v1.json")
+    let t = try! TideTranslator(json: v1)
+    check(t.id == "ikarosu-v1" && t.major == 1 && t.match.reportSize == 64 && t.conflicts.first?.bundleIDs == ["jp.co.pfu.hhkb-keymap-tool"], "tide v1: the translator reads")
+    let hello = t.helloReport()!
+    check(hello.count == 64 && Array(hello[0..<7]) == [0xAA, 0xAA, 0xF1, 0x01, 0x02, 1, 0] && hello[7...].allSatisfy { $0 == 0 }, "tide v1: hello is the template, padded")
+    let state = t.stateReport(t.stateBody(mode: .henkan, profile: 1, caps: true, take: ["KanaMode", "Lang1"]))!
+    check(Array(state[0..<9]) == [0xAA, 0xAA, 0xF1, 0x02, 0x04, 1, 1, 1, 0x28], "tide v1: state carries mode, profile, caps and the take mask")
+    check(t.stateBody(mode: .muhenkan, profile: nil, caps: false, take: [])[1] == 255, "tide v1: no profile is profile_none")
+    var reply = tidePad([0x55, 0x55, 0xF1, 0, 0x01, 0x06, 1, 0, 0x11, 0xB8, 0x0B])
+    check(t.read(reply) == .hello(status: "ok", major: 1, minor: 0, features: ["keys", "take"], leaseMs: 3000, nk: [], echo: []), "tide v1: hello reply: status, features, lease")
     reply[3] = 4
-    if case .hello(let status, _, _) = t.read(reply) { check(status == "blocked", "tide: hello reply status 4 is blocked") } else { check(false, "tide: hello reply status 4 is blocked") }
-    var st = [UInt8](repeating: 0, count: 64)
-    st[0...5] = [0x55, 0x55, 0xF1, 2, 0x02, 0x06]
-    check(t.read(st) == .state(status: "no-lease"), "tide: state reply no-lease")
-    var ev = [UInt8](repeating: 0, count: 64)
-    ev[0...14] = [0x55, 0x55, 0xF1, 0, 0x10, 0x09, 0x88, 1, 0x22, 7, 1, 0, 0, 0, 1]
-    check(t.read(ev) == .key(code: "KanaMode", down: true, mods: [.shift], seq: 7, dropped: true), "tide: a key event: code, edge, both shifts as shift, seq, dropped")
+    if case .hello(let status, _, _, _, _, _, _) = t.read(reply) { check(status == "blocked", "tide v1: hello reply status 4 is blocked") } else { check(false, "tide v1: hello reply status 4 is blocked") }
+    check(t.read(tidePad([0x55, 0x55, 0xF1, 2, 0x02, 0x06])) == .state(status: "no-session", enc: []), "tide v1: no-lease reads as no-session")
+    var ev = tidePad([0x55, 0x55, 0xF1, 0, 0x10, 0x09, 0x88, 1, 0x22, 7, 1, 0, 0, 0, 1])
+    check(t.read(ev) == .key(code: "KanaMode", down: true, mods: [.shift], seq: 7, dropped: true), "tide v1: a key event: code, edge, both shifts as shift, seq, dropped")
     ev[6] = 0x04
-    check(t.read(ev) == .other, "tide: an event for a key that is no language key is ignored")
-    check(t.read([UInt8](repeating: 0, count: 64)) == .other, "tide: an unrelated report is ignored")
-    func with(_ edit: (inout [String: Any]) -> Void) -> Data {
-        var o = try! JSONSerialization.jsonObject(with: example) as! [String: Any]
-        edit(&o)
-        return try! JSONSerialization.data(withJSONObject: o)
-    }
-    let denied = with { o in var s = o["state"] as! [String: Any]; s["send"] = "AA AA E0 {mode}"; o["state"] = s }
-    check((try? TideTranslator(json: denied)) == nil && { do { _ = try TideTranslator(json: denied); return false } catch TideTranslator.Problem.denied("state") { return true } catch { return false } }(),
+    check(t.read(ev) == .other, "tide v1: an event for a key that is no language key is ignored")
+    check(t.read([UInt8](repeating: 0, count: 64)) == .other, "tide v1: an unrelated report is ignored")
+    let denied = tideEdit(v1) { o in var s = o["state"] as! [String: Any]; s["send"] = "AA AA E0 {mode}"; o["state"] = s }
+    check({ do { _ = try TideTranslator(json: denied); return false } catch TideTranslator.Problem.denied("state") { return true } catch { return false } }(),
           "tide: a state template that begins like the PFU update request is denied")
-    let via = with { o in var m = o["match"] as! [String: Any]; m["report_size"] = 32; o["match"] = m
-                           var h = o["hello"] as! [String: Any]; h["send"] = "0B {major}"; o["hello"] = h }
+    let via = tideEdit(v1) { o in var m = o["match"] as! [String: Any]; m["report_size"] = 32; o["match"] = m
+                                   var h = o["hello"] as! [String: Any]; h["send"] = "0B {major}"; o["hello"] = h }
     check({ do { _ = try TideTranslator(json: via); return false } catch TideTranslator.Problem.denied("hello") { return true } catch { return false } }(),
           "tide: a 32-byte hello starting 0B (VIA bootloader jump) is denied")
-    let major2 = with { o in o["version"] = ["major": 2, "minor": 0] }
-    check((try? TideTranslator(json: major2)) == nil, "tide: another tide major is not read")
-    check(TideTemplate("AA {x:le24}") == nil && TideTemplate("AAA") == nil && TideTemplate("{x:be16} 01")?.encode(["x": 0x1234], size: 4) == [0x12, 0x34, 1, 0],
+    check((try? TideTranslator(json: tideEdit(v1) { $0["version"] = ["major": 3, "minor": 0] })) == nil, "tide: an unknown tide major is not read")
+    check((try? TideTranslator(json: tideEdit(v1) { $0["version"] = ["major": 2, "minor": 0] })) == nil, "tide: major 2 without security, pair and auth is not read")
+    check(TideTemplate("AA {x:le24}") == nil && TideTemplate("AAA") == nil && TideTemplate("{x:0}") == nil && TideTemplate("{x:be16} 01")?.encode(["x": 0x1234], size: 4) == [0x12, 0x34, 1, 0],
           "tide: templates: unknown widths and bad bytes refused, big-endian fields")
+    check(TideTemplate("01 {k:3} {n}")?.encode(["n": 9], bytes: ["k": [7, 8, 9]], size: 6) == [1, 7, 8, 9, 9, 0]
+          && TideTemplate("01 {k:3} {n}")?.encode(["n": 9], bytes: ["k": [7, 8]], size: 6) == nil
+          && TideTemplate("01 {k:3} {n}")?.decode([1, 7, 8, 9, 5, 0]) == TideTemplate.Fields(ints: ["n": 5], bytes: ["k": [7, 8, 9]]),
+          "tide: byte fields: encoded as they are, of their length only, decoded")
+}
+
+// Major 2: the translators read, and every one in tide/ does.
+let tideV2Data = tideFile("tide/ikarosu.json")
+let tideV2 = try! TideTranslator(json: tideV2Data)
+let tideV1 = try! TideTranslator(json: tideFile("tide/ikarosu-v1.json"))
+do {
+    check(tideV2.major == 2 && tideV2.isPaired && tideV2.slots == 4 && tideV2.pair != nil && tideV2.auth != nil && tideV2.status["auth-failed"] == 6,
+          "tide v2: ikarosu's translator reads")
+    check((try? TideTranslator(json: tideFile("docs/schemas/examples/tide-translator.json")))?.major == 2, "tide v2: the schema's example reads")
+    let files = ((try? FileManager.default.contentsOfDirectory(at: tideRoot.appendingPathComponent("tide"), includingPropertiesForKeys: nil)) ?? []).filter { $0.pathExtension == "json" }
+    check(files.count >= 3 && files.allSatisfy { (try? TideTranslator(json: Data(contentsOf: $0))) != nil }, "tide: every translator in tide/ reads (\(files.count))")
+    check((try? TideTranslator(json: tideEdit(tideV2Data) { o in var h = o["hello"] as! [String: Any]; h["send"] = "AA AA F1 01 12 {major} {minor} {nh:8}"; o["hello"] = h })) == nil,
+          "tide v2: a challenge of the wrong length is refused")
+    check((try? TideTranslator(json: tideEdit(tideV2Data) { o in var s = o["security"] as! [String: Any]; s["scheme"] = "none"; o["security"] = s })) == nil,
+          "tide v2: an unknown security scheme is refused")
+    check({ do { _ = try TideTranslator(json: tideEdit(tideV2Data) { o in var p = o["pair"] as! [String: Any]; p["send"] = "AA AA E0 {key:32}"; o["pair"] = p }); return false }
+            catch TideTranslator.Problem.denied("pair") { return true } catch { return false } }(), "tide v2: the deny list covers pair too")
+    check((try? TideTranslator(json: tideEdit(tideFile("tide/ikarosu-v1.json")) { $0["auth"] = ["send": "AA AA F1 02 11 {slot} {tag:16}", "reply": "55 55 F1 {status} 02 {len}"] })) == nil,
+          "tide v1: a major-1 translator with auth is refused")
+    // Error replies are shorter: {len} is read and ignored.
+    check(tideV2.read(tidePad([0x55, 0x55, 0xF1, 4, 0x01, 0x05, 2, 0, 0x31, 0xB8, 0x0B])) == .hello(status: "blocked", major: 2, minor: 0, features: ["keys", "take", "paired"], leaseMs: 3000, nk: [UInt8](repeating: 0, count: 16), echo: [0, 0, 0, 0]),
+          "tide v2: a short hello reply (blocked) still reads")
+    check(tideV2.read(tidePad([0x55, 0x55, 0xF1, 5, 0x20, 0x00])) == .pair(status: "presence-needed", slot: 0), "tide v2: pair reply presence-needed")
+}
+
+// The crypto: the published vectors, and values from ikarosu's tools/tide.py (checked on the keyboard).
+do {
+    check(TideCrypto.sha256(Array("abc".utf8)) == hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+          && TideCrypto.sha256([]) == hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"), "tide crypto: SHA-256 (FIPS 180)")
+    check(TideCrypto.hmac([UInt8](repeating: 0x0b, count: 20), Array("Hi There".utf8)) == hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+          && TideCrypto.hmac(Array("Jefe".utf8), Array("what do ya want ".utf8), Array("for nothing?".utf8)) == hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"),
+          "tide crypto: HMAC-SHA-256 (RFC 4231, cases 1 and 2; parts joined)")
+    check(TideCrypto.chacha20(key: [UInt8](repeating: 0, count: 32), nonce: [UInt8](repeating: 0, count: 12), [UInt8](repeating: 0, count: 64))
+          == hex("76b8e0ada0f13d90405d6ae55386bd28bdd219b8a08ded1aa836efcc8b770dc7da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee6586"),
+          "tide crypto: ChaCha20 block counter 0 (RFC 8439 A.1 #1)")
+    // RFC 8439 §2.4.2 starts at block counter 1: one block of zeros in front stands for it.
+    let sunscreen = Array("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".utf8)
+    let ct = TideCrypto.chacha20(key: Array(0...31), nonce: hex("000000000000004a00000000"), [UInt8](repeating: 0, count: 64) + sunscreen)
+    check(Array(ct[64...]) == hex("""
+        6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d8\
+        07ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d
+        """), "tide crypto: ChaCha20 over several blocks (RFC 8439 §2.4.2)")
+    check(TideCrypto.equal([1, 2, 3], [1, 2, 3]) && !TideCrypto.equal([1, 2, 3], [1, 2, 4]) && !TideCrypto.equal([1], [1, 2]), "tide crypto: equal")
+    let k: [UInt8] = Array(0x40...0x5F), nk = [UInt8](repeating: 0x11, count: 16), nh: [UInt8] = Array(0xA0...0xAF)
+    check(TideCrypto.authTag(key: k, nk: nk, nh: nh) == hex("358817f5174bb302c9d21814b3ce4f69"), "tide crypto: the auth tag, as tide.py makes it")
+    let (kmac, kenc) = TideCrypto.sessionKeys(key: k, nk: nk, nh: nh)
+    check(kmac == hex("b1a339c74d4da7ab772b5b33a7df51fc0a2b0af0892889383963a7c07a7f1044") && kenc == hex("31ae85bba4ebd35deec727d86ee5129fd9b47ef122350e9b5ded6bf0dc64d80b"),
+          "tide crypto: the session keys, as tide.py makes them")
+    check(TideCrypto.stateTag(kmac: kmac, ctr: 7, body: [1, 2, 1, 0x28]) == hex("0f1302106a944aa9ac5c10c3"), "tide crypto: the state tag, as tide.py makes it")
+    check(TideCrypto.chacha20(key: kenc, nonce: TideCrypto.nonce("E", 3), hex("5dc647694cbffbcf")) == [0x88, 1, 0x22, 0x10, 0x27, 0, 0, 0],
+          "tide crypto: a key event decrypts, as tide.py encrypts it")
+    let report = tideV2.stateReport([1, 2, 1, 0x28], ctr: 7, kmac: kmac)!
+    check(Array(report[0..<25]) == [0xAA, 0xAA, 0xF1, 0x03, 0x14, 7, 0, 0, 0, 1, 2, 1, 0x28] + hex("0f1302106a944aa9ac5c10c3"), "tide v2: the state report: counter, state, tag")
+}
+
+/// A keyboard on tide major 2 (or 1), as ikarosu's ikarosu_tide.c answers.
+final class TideKeyboard {
+    var slots: [[UInt8]?] = [nil, nil, nil, nil]
+    var presence = false
+    var blocked = false
+    var major = 2
+    private var nonces: UInt8 = 0
+    private var nk: [UInt8] = []
+    private var nh: [UInt8]?
+    private var kmac, kenc: [UInt8]?
+    private var ctr: UInt32 = 0
+    private var seq: UInt32 = 0
+    private(set) var take = 0
+    private(set) var held = false
+    var sent: [[UInt8]] = []
+
+    private func reply(_ sub: UInt8, _ status: UInt8, _ data: [UInt8] = []) -> [UInt8] {
+        tidePad([0x55, 0x55, 0xF1, status, sub, UInt8(data.count)] + data)
+    }
+
+    func handle(_ r: [UInt8]) -> [UInt8]? {
+        sent.append(r)
+        guard r.count >= 5, r[0] == 0xAA, r[1] == 0xAA, r[2] == 0xF1 else { return nil }
+        let sub = r[3], len = Int(r[4]), p = Array(r[5..<(5 + len)])
+        if major == 1 {
+            // A v1 keyboard (ikarosu 667d968c): its replies' length byte is 6.
+            func v1(_ sub: UInt8, _ status: UInt8) -> [UInt8] { tidePad([0x55, 0x55, 0xF1, status, sub, 6, 1, 0, 0x11, 0xB8, 0x0B]) }
+            if sub == 0x01 && len == 2 { return v1(1, p[0] == 1 ? (blocked ? 4 : 0) : 1) }
+            if sub == 0x02 && len == 4 { take = Int(p[3]); return v1(2, 0) }
+            return v1(sub, 1)
+        }
+        switch (sub, len) {
+        case (0x20, 32):
+            guard presence else { return reply(0x20, 5) }
+            if let i = slots.firstIndex(where: { $0 == p }) { return reply(0x20, 0, [UInt8(i)]) }
+            guard let i = slots.firstIndex(where: { $0 == nil }) else { return reply(0x20, 3) }
+            slots[i] = p
+            return reply(0x20, 0, [UInt8(i)])
+        case (0x21, 0):
+            guard presence else { return reply(0x21, 5) }
+            slots = [nil, nil, nil, nil]
+            held = false
+            return reply(0x21, 0)
+        case (0x01, 18):
+            let version: [UInt8] = [2, 0, 0x31, 0xB8, 0x0B]
+            if p[0] != 2 { return reply(1, 1, version) }
+            if blocked { return reply(1, 4, version) }
+            nonces &+= 1
+            nk = [UInt8](repeating: nonces, count: 16)
+            nh = Array(p[2..<18])
+            return reply(1, 0, version + nk + Array(nh!.prefix(4)))
+        case (0x02, 17):
+            if blocked { return reply(2, 4) }
+            guard let n = nh else { return reply(2, 2) }
+            nh = nil   // one try per challenge
+            let s = Int(p[0])
+            if s < 4, let k = slots[s], TideCrypto.equal(TideCrypto.authTag(key: k, nk: nk, nh: n), Array(p[1..<17])) {
+                (kmac, kenc) = TideCrypto.sessionKeys(key: k, nk: nk, nh: n)
+                ctr = 0
+                seq = 0
+                held = true
+                return reply(2, 0, [0xB8, 0x0B])
+            }
+            return reply(2, 6)
+        case (0x03, 20):
+            guard held, let kmac, let kenc else { return reply(3, 2) }
+            let c = UInt32(p[0]) | UInt32(p[1]) << 8 | UInt32(p[2]) << 16 | UInt32(p[3]) << 24
+            guard TideCrypto.equal(TideCrypto.stateTag(kmac: kmac, ctr: c, body: Array(p[4..<8])), Array(p[8..<20])), c > ctr else { return reply(3, 6) }
+            ctr = c
+            take = Int(p[7])
+            return reply(3, 0, TideCrypto.chacha20(key: kenc, nonce: TideCrypto.nonce("R", c), Array(p[4..<8]) + [0xB8, 0x0B]))
+        default:
+            return reply(sub, 1)
+        }
+    }
+
+    /// A key event, as the keyboard sends it while a lease holds.
+    func event(_ usage: UInt8, down: Bool, mods: UInt8 = 0) -> [UInt8] {
+        if major == 1 { return tidePad([0x55, 0x55, 0xF1, 0, 0x10, 0x09, usage, down ? 1 : 0, mods, UInt8(seq & 0xFF), 0, 0, 0, 0, 0]) }
+        let plain: [UInt8] = [usage, down ? 1 : 0, mods, 0x10, 0x27, 0, 0, 0]
+        let r = tidePad([0x55, 0x55, 0xF1, 0, 0x10, 0x0C] + TideCrypto.le32(seq) + TideCrypto.chacha20(key: kenc!, nonce: TideCrypto.nonce("E", seq), plain))
+        seq += 1
+        return r
+    }
+}
+
+/// Runs the link against the keyboard from `t` for `seconds`, as the helper does: a tick every 50 ms,
+/// and each reply handled at once (with the report it makes sent at once).
+var tideRandom: UInt8 = 0
+func tideRandomBytes(_ n: Int) -> [UInt8] { tideRandom &+= 1; return [UInt8](repeating: tideRandom, count: n) }
+func tideRun(_ link: TideLink, _ kb: TideKeyboard, from t: inout TimeInterval, for seconds: TimeInterval,
+             host: TideHost = TideHost(mode: .henkan, profile: nil, caps: false, take: ["KanaMode", "Lang1"]), running: Set<String> = [], answer: Bool = true) {
+    let end = t + seconds
+    while t < end {
+        var report = link.tick(now: t, running: running, host: host, canSend: true)
+        while let r = report {
+            guard let reply = kb.handle(r), answer else { break }
+            link.receive(reply, now: t)
+            report = link.tick(now: t, running: running, host: host, canSend: true)
+        }
+        t += 0.05
+    }
+}
+
+do {
+    // A paired session: hello, auth, state, verified, then the keys bada takes.
+    let k: [UInt8] = Array(0x40...0x5F)
+    let kb = TideKeyboard()
+    kb.slots[1] = k
+    let link = TideLink(candidates: [tideV1, tideV2], keys: ["ikarosu": TideKey(slot: 1, key: k)], random: tideRandomBytes)
+    check(link.translator.id == "ikarosu", "tide link: the major-2 translator goes first")
+    var t: TimeInterval = 0
+    tideRun(link, kb, from: &t, for: 0.2)
+    check(link.phase == .held && kb.held && link.published["version"] as? String == "2.0" && link.published["paired"] as? Bool == true, "tide link: a paired session is held")
+    check(kb.take == 0x28 && link.take == ["KanaMode", "Lang1"], "tide link: the keys to take go once the session is verified")
+    link.receive(kb.event(0x88, down: true, mods: 0x02), now: t)
+    link.receive(kb.event(0x88, down: false), now: t)
+    link.receive(kb.event(0x8A, down: true), now: t)   // Convert: not taken, macOS has it
+    check(link.events == [.init(code: "KanaMode", down: true, mods: [.shift]), .init(code: "KanaMode", down: false, mods: [])], "tide link: encrypted key events decrypt; only taken keys run")
+    link.events = []
+    let replay = kb.event(0x90, down: true)
+    link.receive(replay, now: t)
+    link.receive(replay, now: t)
+    check(link.events.count == 1, "tide link: a replayed key event is ignored")
+    link.receive(tidePad([0x55, 0x55, 0xF1, 0, 0x10, 0x0C, 0xFF, 0xFF, 0xFF, 0x7F, 1, 2, 3, 4, 5, 6, 7, 8]), now: t)
+    link.receive(kb.event(0x90, down: false), now: t)
+    check(link.events.count == 2, "tide link: a forged event with a high seq is dropped, and the next real one still runs")
+    link.events = []
+    tideRun(link, kb, from: &t, for: 5)
+    check(link.phase == .held && kb.held, "tide link: the lease is renewed (\(link.phase))")
+    // Another program's state reply (the right shape, not decrypting to bada's state) changes nothing.
+    var foreign = tidePad([0x55, 0x55, 0xF1, 0, 0x03, 0x06, 1, 2, 3, 4, 5, 6])
+    link.receive(foreign, now: t)
+    foreign[3] = 6
+    link.receive(foreign, now: t + 5)   // no state of bada's waiting: not bada's
+    check(link.phase == .held, "tide link: another program's state replies are ignored")
+    // The keyboard goes quiet: after two seconds bada stops renewing, and takes nothing.
+    tideRun(link, kb, from: &t, for: 2.5, answer: false)
+    check(link.phase == .connecting && link.take.isEmpty, "tide link: a keyboard that goes quiet gets no renewal (\(link.phase))")
+    tideRun(link, kb, from: &t, for: 1.5)
+    check(link.phase == .held, "tide link: and the session starts again when it answers")
+    // A conflicting program pauses the link.
+    tideRun(link, kb, from: &t, for: 0.2, running: ["jp.co.pfu.hhkb-keymap-tool"])
+    check(link.phase == .conflict && link.published["conflict"] as? String == "pfu-hhkb-keymap-tool" && link.take.isEmpty, "tide link: a conflict pauses it")
+    tideRun(link, kb, from: &t, for: 1.2)
+    check(link.phase == .held, "tide link: and it comes back when the program quits")
+}
+
+do {
+    // §4: a hello reply for someone else's challenge is ignored; their hello replaced bada's
+    // challenge, so bada's auth fails, and bada starts again rather than trying another slot.
+    let k: [UInt8] = Array(0x40...0x5F)
+    let kb = TideKeyboard()
+    kb.slots[0] = k
+    let link = TideLink(candidates: [tideV2], keys: ["ikarosu": TideKey(slot: 0, key: k)], random: tideRandomBytes)
+    let host = TideHost()
+    let hello = link.tick(now: 0, running: [], host: host, canSend: true)!
+    let mine = kb.handle(hello)!
+    var other = tideV2.helloReport(nh: [UInt8](repeating: 0xEE, count: 16))!
+    let theirs = kb.handle(other)!   // another program's hello, after bada's
+    link.receive(theirs, now: 0.01)
+    check(link.tick(now: 0.01, running: [], host: host, canSend: true) == nil, "tide link: a hello reply with another echo is ignored")
+    link.receive(mine, now: 0.02)
+    let auth = link.tick(now: 0.02, running: [], host: host, canSend: true)!
+    check(auth[3] == 0x02, "tide link: its own hello reply leads to auth")
+    link.receive(kb.handle(auth)!, now: 0.03)
+    check(link.phase == .connecting, "tide link: auth fails after a replaced challenge, and bada starts again")
+    other = link.tick(now: 0.03, running: [], host: host, canSend: true)!
+    check(other[3] == 0x01, "tide link: with a new hello at once")
+    var t = 0.03
+    link.receive(kb.handle(other)!, now: t)
+    tideRun(link, kb, from: &t, for: 0.2)
+    check(link.phase == .held && kb.sent.filter { $0[3] == 0x02 }.allSatisfy { $0[5] == 0 }, "tide link: and holds the session, never trying another slot")
+}
+
+do {
+    // A key the keyboard doesn't have: every slot is tried, then the link is unpaired (major 2 only)
+    // or falls back to major 1 (both translators on).
+    let kb = TideKeyboard()
+    kb.slots[2] = [UInt8](repeating: 9, count: 32)
+    let link = TideLink(candidates: [tideV2], keys: ["ikarosu": TideKey(slot: 1, key: [UInt8](repeating: 1, count: 32))], random: tideRandomBytes)
+    var t: TimeInterval = 0
+    tideRun(link, kb, from: &t, for: 1)
+    let tried = kb.sent.filter { $0[3] == 0x02 }.map { Int($0[5]) }
+    check(link.phase == .unpaired && tried == [1, 2, 3, 0] && link.published["paired"] as? Bool == false, "tide link: a key no slot holds: every slot tried once, then unpaired (\(tried))")
+    let sent = kb.sent.count
+    tideRun(link, kb, from: &t, for: 70)
+    check(kb.sent.count == sent, "tide link: an unpaired link sends nothing")
+    // Pairing: presence needed, then the chord, then a session.
+    link.startPairing("ikarosu", erase: false, now: t)
+    tideRun(link, kb, from: &t, for: 2)
+    check(link.phase == .pairing && link.outcome?.outcome == .waiting && kb.sent.suffix(3).allSatisfy { $0[3] == 0x20 }, "tide link: pairing waits for the chord, resending")
+    let resends = kb.sent.filter { $0[3] == 0x20 }.count
+    check((3...5).contains(resends), "tide link: pair is sent every 500 ms (\(resends) in 2 s)")
+    kb.presence = true
+    link.stored = []
+    tideRun(link, kb, from: &t, for: 0.5)
+    check(link.outcome?.outcome == .paired(slot: 0) && link.stored.first?.key?.slot == 0 && link.phase == .held && kb.held,
+          "tide link: paired in a free slot, stored, and the session held")
+    // The same keyboard with every slot used.
+    let full = TideKeyboard()
+    full.presence = true
+    full.slots = [[1], [2], [3], [4]].map { $0 + [UInt8](repeating: 0, count: 31) }
+    let l2 = TideLink(candidates: [tideV2], keys: [:], random: tideRandomBytes)
+    check(l2.phase == .unpaired, "tide link: no key: unpaired, nothing sent")
+    l2.startPairing("ikarosu", erase: false, now: 0)
+    t = 0
+    tideRun(l2, full, from: &t, for: 0.2)
+    check(l2.outcome?.outcome == .full && l2.phase == .unpaired, "tide link: every slot used: full")
+    l2.startPairing("ikarosu", erase: true, now: t)
+    tideRun(l2, full, from: &t, for: 0.2)
+    check(l2.outcome?.outcome == .erased && full.slots.allSatisfy { $0 == nil }, "tide link: erase all pairings")
+    let slow = TideKeyboard()
+    let l3 = TideLink(candidates: [tideV2], keys: [:], random: tideRandomBytes)
+    l3.startPairing("ikarosu", erase: false, now: 0)
+    t = 0
+    tideRun(l3, slow, from: &t, for: 61)
+    check(l3.outcome?.outcome == .timeout && l3.phase == .unpaired, "tide link: no chord within 60 s: timeout")
+}
+
+do {
+    // One keyboard, two majors: a v1 keyboard answers v2's hello unsupported; the link falls back to v1.
+    let kb = TideKeyboard()
+    kb.major = 1
+    let link = TideLink(candidates: [tideV2, tideV1], keys: ["ikarosu": TideKey(slot: 0, key: [UInt8](repeating: 1, count: 32))], random: tideRandomBytes)
+    var t: TimeInterval = 0
+    tideRun(link, kb, from: &t, for: 0.3)
+    check(link.phase == .held && link.translator.id == "ikarosu-v1" && kb.take == 0x28, "tide link: a v1 keyboard: v2 unsupported, v1 held")
+    link.receive(kb.event(0x90, down: true), now: t)
+    check(link.events == [.init(code: "Lang1", down: true, mods: [])], "tide link: v1 key events in the clear")
+    // Without a key, v2 isn't tried at all.
+    let kb2 = TideKeyboard()
+    kb2.major = 1
+    let l2 = TideLink(candidates: [tideV2, tideV1], keys: [:], random: tideRandomBytes)
+    t = 0
+    tideRun(l2, kb2, from: &t, for: 0.3)
+    check(l2.phase == .held && l2.translator.id == "ikarosu-v1" && kb2.sent.allSatisfy { $0[3] != 0x01 || $0[4] == 0x02 }, "tide link: no key: straight to v1")
+    // A v2 keyboard, no key yet, both translators on: v1 is refused, and the link says to pair.
+    let kb6 = TideKeyboard()
+    let l6 = TideLink(candidates: [tideV2, tideV1], keys: [:], random: tideRandomBytes)
+    t = 0
+    tideRun(l6, kb6, from: &t, for: 0.3)
+    check(l6.phase == .unpaired && kb6.sent.count == 1, "tide link: a v2 keyboard with no key: v1 refused, unpaired")
+    tideRun(l6, kb6, from: &t, for: 61)
+    check(l6.phase == .unpaired && kb6.sent.count == 2, "tide link: v1 is tried again a minute later")
+    // Only major 2 and a v1 keyboard: unsupported, tried again a minute later, never given up.
+    let kb3 = TideKeyboard()
+    kb3.major = 1
+    let l3 = TideLink(candidates: [tideV2], keys: ["ikarosu": TideKey(slot: 0, key: [UInt8](repeating: 1, count: 32))], random: tideRandomBytes)
+    t = 0
+    tideRun(l3, kb3, from: &t, for: 0.3)
+    check(l3.phase == .unsupported, "tide link: no translator of the keyboard's major: unsupported")
+    let before = kb3.sent.count
+    tideRun(l3, kb3, from: &t, for: 61)
+    check(kb3.sent.count > before && l3.phase == .unsupported, "tide link: unsupported is tried again later")
+    // blocked: retry_ms later, then held.
+    let kb4 = TideKeyboard()
+    kb4.slots[0] = [UInt8](repeating: 1, count: 32)
+    kb4.blocked = true
+    let l4 = TideLink(candidates: [tideV2], keys: ["ikarosu": TideKey(slot: 0, key: [UInt8](repeating: 1, count: 32))], random: tideRandomBytes)
+    t = 0
+    tideRun(l4, kb4, from: &t, for: 5)
+    check(l4.phase == .blocked && kb4.sent.count == 1, "tide link: blocked waits retry_ms")
+    kb4.blocked = false
+    tideRun(l4, kb4, from: &t, for: 6)
+    check(l4.phase == .held, "tide link: and then holds the session")
+    // A keyboard that answers nothing: five hellos, then a minute's wait.
+    let mute = TideLink(candidates: [tideV2], keys: ["ikarosu": TideKey(slot: 0, key: [UInt8](repeating: 1, count: 32))], random: tideRandomBytes)
+    let kb5 = TideKeyboard()
+    t = 0
+    tideRun(mute, kb5, from: &t, for: 10, answer: false)
+    check(mute.phase == .silent && kb5.sent.count == 5, "tide link: no answer: five hellos, then silent (\(kb5.sent.count))")
 }
 
 // MARK: harness settings: apps (issue #11)

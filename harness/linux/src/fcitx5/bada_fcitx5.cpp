@@ -31,6 +31,7 @@
 #include <fcitx/text.h>
 #include <fcitx/userinterface.h>
 #include <fcitx/userinterfacemanager.h>
+#include <notifications_public.h>
 
 #include "harness.h"
 #include "publish.h"
@@ -243,6 +244,9 @@ public:
 };
 
 class BadaEngine final : public fcitx::InputMethodEngineV2 {
+    // The notifications addon, if Fcitx5 has it: bada-tide's pairing messages.
+    FCITX_ADDON_DEPENDENCY_LOADER(notifications, instance_->addonManager());
+
 public:
     explicit BadaEngine(fcitx::Instance* instance)
         : instance_(instance), factory_([](fcitx::InputContext&) { return new State(); }) {
@@ -278,6 +282,7 @@ public:
     }
 
     ~BadaEngine() override {
+        for (auto& action : tide_actions_) instance_->userInterfaceManager().unregisterAction(action.get());
         for (auto& action : profile_actions_) instance_->userInterfaceManager().unregisterAction(action.get());
         instance_->userInterfaceManager().unregisterAction(&mode_action_);
     }
@@ -425,6 +430,7 @@ private:
         action_targets_.clear();
         add("muhenkan", bada::Mode::kMuhenkan, "");
         for (const bada::Profile& p : session_->profiles()) add(p.name.empty() ? p.id : p.name, bada::Mode::kHenkan, p.id);
+        BuildTideMenu();
     }
 
     void UpdateAction(fcitx::InputContext* ic) {
@@ -476,7 +482,7 @@ private:
         SyncTide();
     }
 
-    // --- bada-tide (docs/bada-tide-v1.md; src/common/tide_hub.h)
+    // --- bada-tide (docs/bada-tide-v2.md; src/common/tide_hub.h)
 
     void StartTide() {
         bada::TideHub::Options options;
@@ -484,6 +490,7 @@ private:
         options.log = [](const std::string& line) { BADA_INFO() << line; };
         options.key = [this](const bada::tide::Link::Key& key) { TideKey(key); };
         options.changed = [this] { TideStatusChanged(); };
+        options.pairing = [this](const std::string& message, bool done) { TideSay(message, done); };
         tide_ = std::make_unique<bada::TideHub>(std::move(options));
         if (tide_->fd() < 0) {
             tide_.reset();
@@ -495,6 +502,57 @@ private:
                                                          return true;
                                                      });
         SyncTide();
+    }
+
+    // The keyboards to pair, in the input method's menu (bada-tide §3): for each major-2 translator
+    // in the settings folder, Pair and Erase All Pairings while one of its keyboards is connected,
+    // and Forget while bada has its key. Only the user's click starts any of them.
+    void BuildTideMenu() {
+        auto& ui = instance_->userInterfaceManager();
+        for (auto& action : tide_actions_) {
+            menu_.removeAction(action.get());
+            ui.unregisterAction(action.get());
+        }
+        tide_actions_.clear();
+        tide_shown_ = tide_ ? tide_->Keyboards() : std::vector<bada::TideHub::Keyboard>{};
+        auto add = [&](const std::string& label, std::function<void()> run) {
+            auto action = std::make_unique<fcitx::SimpleAction>();
+            if (run) {
+                action->setShortText(label);
+                action->connect<fcitx::SimpleAction::Activated>([run](fcitx::InputContext*) { run(); });
+            } else {
+                action->setSeparator(true);
+            }
+            ui.registerAction("bada-tide-" + std::to_string(tide_actions_.size()), action.get());
+            menu_.addAction(action.get());
+            tide_actions_.push_back(std::move(action));
+        };
+        for (const bada::TideHub::Keyboard& k : tide_shown_) {
+            if (!k.connected && !k.paired) continue;
+            if (tide_actions_.empty()) add("", nullptr);
+            const std::string id = k.translator;
+            if (k.connected) {
+                add("Pair Keyboard (" + k.name + ")\xE2\x80\xA6", [this, id] { tide_->Pair(id); });
+                add("Erase All Pairings on " + k.name + "\xE2\x80\xA6", [this, id] { tide_->UnpairAll(id); });
+            }
+            if (k.paired) add("Forget " + k.name, [this, id] { tide_->Forget(id); });
+        }
+    }
+
+    // A pairing's message: a notification, which the next one replaces; the input panel's aux text
+    // where Fcitx5 has no notifications.
+    void TideSay(const std::string& message, bool done) {
+        BADA_INFO() << message;
+        if (auto* n = notifications()) {
+            tide_note_ = n->call<fcitx::INotifications::sendNotification>(
+                "bada", tide_note_, "input-keyboard", done ? "bada: keyboard pairing" : "bada: confirm on the keyboard",
+                message, std::vector<std::string>{}, done ? 10000 : 60000, nullptr, nullptr);
+            return;
+        }
+        fcitx::InputContext* ic = instance_->mostRecentInputContext();
+        if (!ic) return;
+        ic->inputPanel().setAuxUp(fcitx::Text(message));
+        ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
     }
 
     // The text field bada has in focus, or nullptr: bada takes keys only while it has one, so the
@@ -559,9 +617,16 @@ private:
         SyncTide();
     }
 
-    // The links changed: the state says so (`harness.tide`).
+    // The links changed: the state says so (`harness.tide`), and the menu has what can be paired.
     void TideStatusChanged() {
         if (!session_) return;
+        // Later, not now: this can run inside a click on one of the actions the rebuild replaces.
+        if (tide_ && tide_->Keyboards() != tide_shown_) {
+            tide_rebuild_ = instance_->eventLoop().addDeferEvent([this](fcitx::EventSource*) {
+                BuildTideMenu();
+                return true;
+            });
+        }
         fcitx::InputContext* ic = TideField();
         State* state = ic ? ic->propertyFor(&factory_) : nullptr;
         if (state && state->context) {
@@ -579,6 +644,10 @@ private:
     fcitx::Menu menu_;
     std::vector<std::unique_ptr<fcitx::SimpleAction>> profile_actions_;
     std::vector<std::pair<bada::Mode, std::string>> action_targets_;
+    std::vector<std::unique_ptr<fcitx::SimpleAction>> tide_actions_;
+    std::vector<bada::TideHub::Keyboard> tide_shown_;
+    std::uint32_t tide_note_ = 0;  // the notification a pairing's next message replaces
+    std::unique_ptr<fcitx::EventSource> tide_rebuild_;
     std::unique_ptr<bada::TideHub> tide_;
     std::unique_ptr<fcitx::EventSourceIO> tide_io_;
     fcitx::TrackableObjectReference<fcitx::InputContext> tide_ic_;

@@ -9,8 +9,11 @@
 //   helper -> text service   kKeyMessage    a key the keyboard reported, that bada took. PackKey
 //   helper -> text service   kAskMessage    send kHostMessage now (the helper started, or focus moved)
 //   helper -> text service   kStatusMessage the status block changed: publish the state again
+//   text service -> helper   WM_COPYDATA    a command of the user's (bada-tide §3): dwData PackCommand,
+//                                           lpData the translator's id in UTF-8. Sent, not posted
 //
-// The status block (kStatusMapping) is the helper's `harness.tide` and its problems, as JSON.
+// The status block (kStatusMapping) is the helper's `harness.tide` and its problems, as JSON, and
+// what the input menu offers for pairing.
 #pragma once
 
 #include <cstddef>
@@ -81,11 +84,28 @@ inline std::optional<KeyEvent> UnpackKey(std::uintptr_t wparam, std::intptr_t lp
     return key;
 }
 
+// The user's commands for a major-2 translator (bada-tide §3), from the input menu: Pair keyboard,
+// Erase all pairings, Forget this keyboard. The helper shows the prompt and the outcome itself.
+enum class Command : std::uint32_t { kPair = 1, kUnpairAll = 2, kForget = 3 };
+inline constexpr std::uintptr_t kCommandTag = 0x74696400;  // "tid", then the command
+
+inline std::uintptr_t PackCommand(Command command) { return kCommandTag | static_cast<std::uintptr_t>(command); }
+
+inline std::optional<Command> UnpackCommand(std::uintptr_t data) {
+    if ((data & ~static_cast<std::uintptr_t>(0xFF)) != kCommandTag) return std::nullopt;
+    const std::uintptr_t c = data & 0xFF;
+    if (c < 1 || c > 3) return std::nullopt;
+    return static_cast<Command>(c);
+}
+
 // The status block:
 //   offset  size  field
 //        0     4  sequence   odd while the text is being written
 //        4     4  length     bytes of the text
-//        8     …  text       UTF-8 JSON {"links": [...], "problems": [...]}
+//        8     …  text       UTF-8 JSON {"links": [...], "problems": [...], "pairing": [...]}
+// `links` is `harness.tide` (bada-tide §9). `pairing` has one item for each major-2 translator in
+// the folder: {"id", "name", "connected", "paired", "busy"}: `name` is the connected keyboard's USB
+// product name, or the translator's id; `busy` while a pairing or an erase runs.
 inline constexpr std::size_t kStatusSize = 16384;
 
 // One writer (the helper). Returns false when the text doesn't fit.

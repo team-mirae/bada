@@ -1,11 +1,14 @@
 import Cocoa
 
-/// bada-tide (docs/bada-tide-v1.md) in the input method: keyboards that report their language keys to
+/// bada-tide (docs/bada-tide-v2.md) in the input method: keyboards that report their language keys to
 /// bada directly. The devices are the helper's (TideHelper, `Bada --tide-helper`), started while the
 /// settings folder has a translator in `tide/`; this end tells it bada's state and runs the key events
 /// it passes up through the key table.
 ///
-/// Nothing is saved. If bada quits, the helper's stdin closes and it exits; if the helper dies, the
+/// Pairing (bada-tide §3) starts only from the input menu: TidePairingWindow shows what to do on the
+/// keyboard, then asks the helper to pair, and shows how it went.
+///
+/// Nothing is saved here (the helper keeps the pairing keys in the Keychain). If bada quits, the helper's stdin closes and it exits; if the helper dies, the
 /// leases run out by themselves and bada starts it again.
 enum Tide {
     private static var helper: Process?
@@ -16,8 +19,14 @@ enum Tide {
 
     /// The keys tide reads now (for `harness.keys.available`).
     private(set) static var availableKeys: Set<String> = []
-    /// What `harness.tide` publishes (bada-tide §8).
+    /// What `harness.tide` publishes (bada-tide §9).
     private(set) static var published: [[String: Any]] = []
+    /// A major-2 translator of a connected keyboard: what the input menu can pair.
+    struct Pairable: Equatable {
+        var id, name, pairing: String
+        var paired: Bool
+    }
+    private(set) static var pairable: [Pairable] = []
     private(set) static var problems: [Problem] = []
 
     static var folder: URL { Bada.folder.appendingPathComponent("tide") }
@@ -87,6 +96,7 @@ enum Tide {
     private static func clear() {
         let had = !published.isEmpty || !availableKeys.isEmpty
         published = []
+        pairable = []
         availableKeys = []
         problems = []
         if had {
@@ -94,6 +104,12 @@ enum Tide {
             StatePublisher.refresh()
         }
     }
+
+    /// From the input menu: pair with a keyboard, erase every pairing on it, or forget bada's key.
+    static func pair(_ id: String) { send(["pair": id]) }
+    static func erase(_ id: String) { send(["erase": id]) }
+    static func cancelPairing() { send(["cancel": true]) }
+    static func forget(_ id: String) { send(["forget": id]) }
 
     private static func send(_ object: [String: Any]) {
         guard let input, let line = JSON.text(object) else { return }
@@ -123,8 +139,15 @@ enum Tide {
             if let k = o["key"] as? [String: Any], let code = k["code"] as? String {
                 KeyRouter.tide(code, down: k["down"] as? Bool ?? false, mods: Mods(names: k["mods"] as? [String] ?? []))
             }
+            if let p = o["pairing"] as? [String: Any], let id = p["translator"] as? String {
+                TidePairingWindow.shared.outcome(id, p["outcome"] as? String ?? "", slot: p["slot"] as? Int, status: p["status"] as? String)
+            }
             if let s = o["status"] as? [String: Any] {
                 published = s["links"] as? [[String: Any]] ?? []
+                pairable = (s["pairable"] as? [[String: Any]] ?? []).compactMap {
+                    guard let id = $0["translator"] as? String else { return nil }
+                    return Pairable(id: id, name: $0["name"] as? String ?? id, pairing: $0["pairing"] as? String ?? "", paired: $0["paired"] as? Bool ?? false)
+                }
                 availableKeys = Set(s["available"] as? [String] ?? [])
                 problems = (s["problems"] as? [[String: Any]] ?? []).map {
                     Problem(file: $0["file"] as? String ?? "", path: $0["path"] as? String ?? "", code: $0["code"] as? String ?? "",

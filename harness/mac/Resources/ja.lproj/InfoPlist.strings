@@ -2,3 +2,4 @@
 "CFBundleDisplayName" = "バダ";
 "com.teammirae.inputmethod.Bada.Muhenkan" = "バダ（無変換）";
 "com.teammirae.inputmethod.Bada.Henkan" = "バダ（変換）";
+"CFBundleName" = "バダ設定";

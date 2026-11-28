@@ -223,43 +223,69 @@ jq -r '.mode, .profile' "$XDG_RUNTIME_DIR/bada/state.json"
 
 ## bada-tide
 
-[bada-tide](../../docs/bada-tide-v1.md) links bada to a keyboard that reports its language keys
+[bada-tide](../../docs/bada-tide-v2.md) links bada to a keyboard that reports its language keys
 itself, such as ikarosu on the HHKB Professional HYBRID Type-S (JIS). It is off until a translator
-is in the settings folder: `~/.config/bada/tide/<id>.json` (bada-tide §9). ikarosu publishes its
-own; this repository's are in [tide/](../../tide/). Removing the file turns it off.
+is in the settings folder: `~/.config/bada/tide/<id>.json` (bada-tide §11). ikarosu publishes its
+own; this repository's are in [tide/](../../tide/). Removing the file turns it off. Both tide majors
+are spoken: 1, the open lease, and 2, paired sessions.
 
 - **In the frontend's process.** Fcitx5 and ibus-engine-bada each hold every text field in one
   process, so the link needs no helper: `src/common/tide_hub.h` runs in their event loop (one epoll
   descriptor: the keyboards and a timer, four times a second while one is linked, every two seconds
-  otherwise). `src/core/tide.h` decides the lease, as on Windows.
+  otherwise). `src/core/tide.h` decides the link, as on Windows; `src/core/tide_crypto.h` has
+  SHA-256, HMAC-SHA-256 and ChaCha20, with no library.
 - **Finding the keyboard.** `/sys/class/hidraw/*`: the HID device's `HID_ID` (vendor and product
   id), its `report_descriptor` (usage page and usage, the report sizes; numbered reports never
   match) and the USB device's `bcdDevice` for `version_min`/`version_max` (unknown over Bluetooth: a
   translator with version limits then doesn't match). Looked at every two seconds, and again when the
   translators change. `/dev/hidrawN` is opened non-exclusively, as hidraw always is; reads never
   block, and a send goes on the keyboard's own thread, so a keyboard that doesn't take it holds up
-  nothing.
+  nothing. Every translator that matches the same interface is one link, which tries them highest
+  major first (major 2 only with a key), so a keyboard whose firmware moved to major 2 works with
+  both on.
 - **Access.** hidraw nodes are root's. `udev/70-bada-tide.rules` (installed to
   `lib/udev/rules.d`) tags the keyboards of this repository's translators `uaccess`, so the user at
   the seat may open them; then `sudo udevadm control --reload && sudo udevadm trigger` or replug. A
   keyboard that matches and can't be opened is a `tide-no-access` warning in `harness.problems`.
-- **The lease.** `hello` after every connect, then `state` every third of the lease and at once on
-  every change of mode, profile, Caps Lock or take. A keyboard silent for two seconds is let go.
+- **Pairing** (major 2, bada-tide §3). Only from the input method's menu: Fcitx5's status area
+  menu, or IBus's *Keyboards* property menu, has **Pair Keyboard (…)…** and **Erase All Pairings
+  on …** while a keyboard of a major-2 translator is connected, and **Forget …** while bada has its
+  key. Pairing says first what to do ("Hold A S D F (and nothing else) on the keyboard for 2
+  seconds.", with the translator's `security.pairing`), asks every 500 ms for up to 60 s, and then
+  says how it ended: the slot, not confirmed within 60 s, every slot used (Erase All Pairings frees
+  them), or blocked. Fcitx5 says it with a notification (the input panel's aux text without the
+  notifications addon); IBus with the auxiliary text and the menu's last row.
+- **The key** is a file, `$XDG_STATE_HOME/bada/tide-keys/<translator id>.key`
+  (`~/.local/state/bada/tide-keys/`): the slot byte and K, 33 bytes, in a folder of mode 0700, the
+  file 0600, written to a temporary file and renamed. Any program of the same user can read it. K
+  comes from getrandom(2). Forget deletes the file; the keyboard keeps its slot.
+- **The lease.** Major 1: `hello` after every connect, then `state`. Major 2: `hello` with a fresh
+  challenge, `auth`, then `state` with its counter and tag; the link is held, and takes anything,
+  only once a `state` reply decrypted to what was sent. Only replies to a request of this harness's
+  of the last second count; a `hello` reply to someone else's challenge, a `state` reply that
+  doesn't decrypt right and a key event whose `seq` isn't above the last are ignored. `auth-failed`
+  tries the other slots, one `hello` each; when none knows K the link is `unpaired` and sends
+  nothing until the user pairs. `state` goes every third of the lease (at least every second) and
+  at once on every change of mode, profile, Caps Lock or take. A keyboard silent for two seconds is
+  let go; `blocked` waits `retry_ms`; `unsupported`, no answer or an error wait a minute.
 - **What it takes.** The language keys the key table binds, never Caps Lock, and only while a field
   has bada in focus. Anywhere else bada takes nothing, and the keys are the system's.
 - **The keys.** A taken key runs through the key table in the field in focus as the key itself
   would, with the evdev code and keysym the jp layout gives it (`tide::EvdevOf`); a press the table
   doesn't eat is forwarded to the app.
-- **Conflicts** (bada-tide §5): each translator's `linux.process`, matched against every process's
+- **Conflicts** (bada-tide §7): each translator's `linux.process`, matched against every process's
   `comm`, the file name of its first argument and of its executable, four times a second. PFU's
   Keymap Tool has no Linux version, so ikarosu's lists none here.
-- **The state** has `harness.tide` (bada-tide §8) and the translators' problems.
-- **Tests**: `bada_tide_tests` runs the core and the hub on a `/sys` and `/dev` of its own, where the
-  keyboard is a pseudo-terminal.
+- **The state** has `harness.tide` (bada-tide §9: `state`, `version`, `features`, `take`, `paired`,
+  `conflict`) and the translators' problems.
+- **Tests**: `bada_tide_tests` runs the core, the cryptography against FIPS 180, RFC 4231 and RFC
+  8439, major 2 against ikarosu's keyboard side ported into the test, the key files, and the hub
+  on a `/sys` and `/dev` of its own, where the keyboard is a pseudo-terminal.
 
 **Tested** on Arch Linux (Fcitx5, sway) with ikarosu on an HHKB Professional HYBRID Type-S (JIS),
-over USB, its keymap sending かな and 英数 (`Lang1`, `Lang2`): the lease held, `harness.tide` shows
-what is taken, and the taken keys switch mode and profile in a field. The IBus side builds and isn't
+over USB, on tide major 1, its keymap sending かな and 英数 (`Lang1`, `Lang2`): the lease held,
+`harness.tide` shows what is taken, and the taken keys switch mode and profile in a field. Major 2
+and pairing have run only against the keyboard side in the tests. The IBus side builds and isn't
 run.
 
 ## Not done

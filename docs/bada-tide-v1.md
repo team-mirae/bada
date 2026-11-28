@@ -1,5 +1,9 @@
 # bada-tide v1
 
+> Superseded by [bada-tide v2](bada-tide-v2.md), which adds paired keyboards (tide major 2). A v2
+> harness still links to keyboards on tide major 1 as this page describes; their translators keep
+> `version.major` 1.
+
 An optional link between a **harness** and a **keyboard**: the keyboard tells the harness about its
 language keys directly, and can leave them out of what it sends the OS, so a key is read once, by the
 harness, with no OS permission. A small **translator** file describes each keyboard's wire protocol;

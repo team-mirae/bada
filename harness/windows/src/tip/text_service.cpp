@@ -24,6 +24,8 @@ namespace bada::tip {
 
 // bada-tide: starts the helper (src/tide/) if it should run and doesn't (the end of this file).
 void EnsureTideHelper(const std::filesystem::path& settings_dir);
+// bada-tide: the helper's status block, if it runs (the end of this file).
+std::optional<json::Value> TideStatus();
 
 namespace {
 
@@ -45,6 +47,7 @@ enum MenuId : UINT {
     kMenuAbout,
     kMenuNoProfile,
     kMenuProfileFirst = 100,  // + its place in the list the menu showed
+    kMenuTideFirst = 1000,    // + its place in menu_tide_
 };
 
 bool Down(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }
@@ -1089,11 +1092,41 @@ void TextService::InitMenu(ITfMenu* menu) {
     } else {
         add(menu, kMenuNoProfile, L"The engine can't be used", false, false);
     }
+    // bada-tide §3: pairing, for each major-2 translator in the folder. Pair and erase need the
+    // keyboard connected; forget needs a key. None while one runs.
+    menu_tide_.clear();
+    if (const std::optional<json::Value> status = TideStatus()) {
+        const json::Value* list = status->Get("pairing");
+        bool separated = false;
+        static const std::vector<json::Value> kNone;
+        for (const json::Value& item : list && list->IsArray() ? list->array : kNone) {
+            const std::string id = item.GetString("id");
+            if (id.empty()) continue;
+            const std::wstring name = Wide(item.GetString("name", id));
+            const bool busy = item.GetBool("busy");
+            const auto offer = [&](tide::ipc::Command command, const std::wstring& text) {
+                if (!separated) menu->AddMenuItem(0, TF_LBMENUF_SEPARATOR, nullptr, nullptr, L"", 0, nullptr);
+                separated = true;
+                add(menu, kMenuTideFirst + static_cast<UINT>(menu_tide_.size()), text, false, !busy);
+                menu_tide_.push_back({command, id});
+            };
+            if (item.GetBool("connected")) {
+                offer(tide::ipc::Command::kPair, L"Pair Keyboard (" + name + L")\u2026");
+                offer(tide::ipc::Command::kUnpairAll, L"Erase All Pairings on " + name + L"\u2026");
+            }
+            if (item.GetBool("paired")) offer(tide::ipc::Command::kForget, L"Forget " + name);
+        }
+    }
     menu->AddMenuItem(0, TF_LBMENUF_SEPARATOR, nullptr, nullptr, L"", 0, nullptr);
     add(menu, kMenuAbout, L"bada " + Wide(BADA_VERSION), false, false);
 }
 
 void TextService::OnMenu(UINT id) {
+    if (id >= kMenuTideFirst && id - kMenuTideFirst < menu_tide_.size()) {
+        const auto [command, translator] = menu_tide_[id - kMenuTideFirst];
+        SendTideCommand(command, translator);
+        return;
+    }
     Process& process = GetProcess();
     std::lock_guard<std::recursive_mutex> lock(process.mutex);
     const bool profile = id >= kMenuProfileFirst && id - kMenuProfileFirst < menu_profiles_.size();
@@ -1518,6 +1551,22 @@ bool HasTranslators(const std::filesystem::path& dir) {
     return false;
 }
 
+}  // namespace
+
+std::optional<json::Value> TideStatus() {
+    const HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, tide::ipc::kStatusMapping);
+    if (!mapping) return std::nullopt;
+    std::string text;
+    if (const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0)) {
+        text = tide::ipc::ReadStatus(view).value_or(std::string());
+        UnmapViewOfFile(view);
+    }
+    CloseHandle(mapping);
+    return json::Parse(text);
+}
+
+namespace {
+
 // The key a tide keyboard reported, as the Japanese layout would have it (src/core/keys.cpp reads
 // the scan code).
 RawKey TideRawKey(const tide::ipc::KeyEvent& event) {
@@ -1630,7 +1679,7 @@ void TextService::CloseTideWindow() {
     tide_sent_valid_ = false;
 }
 
-// Tells the helper the harness's state when it changed (bada-tide §3: it renews at once). It takes
+// Tells the helper the harness's state when it changed (bada-tide §5: it renews at once). It takes
 // the language keys the key table binds, never Caps Lock, which Windows keeps the lock of.
 void TextService::SendTideHost(bool force) {
     if (!tide_window_) return;
@@ -1703,6 +1752,30 @@ void TextService::TideKey(const tide::ipc::KeyEvent& event) {
     if (!eaten) ForwardKey(key);
     log::Write(L"tide key %hs, %hs -> %hs", event.code.c_str(), eaten ? "eaten" : "handed to the app",
                session.ModeText().c_str());
+}
+
+// Hands the helper a command of the user's (bada-tide §3). The helper shows the prompt and the
+// outcome in a window of its own, so it may come to the front: this program has the foreground
+// now (the user picked a menu item), and lets it.
+void TextService::SendTideCommand(tide::ipc::Command command, const std::string& translator) {
+    const HWND helper = FindWindowW(tide::ipc::kHelperClass, nullptr);
+    if (!helper) {
+        log::Write(L"tide: no helper for the command");
+        return;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(helper, &pid);
+    if (pid) AllowSetForegroundWindow(pid);
+    COPYDATASTRUCT data = {};
+    data.dwData = tide::ipc::PackCommand(command);
+    data.cbData = static_cast<DWORD>(translator.size());
+    data.lpData = const_cast<char*>(translator.data());
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeoutW(helper, WM_COPYDATA, reinterpret_cast<WPARAM>(tide_window_), reinterpret_cast<LPARAM>(&data),
+                             SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &result) ||
+        !result) {
+        log::Write(L"tide: the helper didn't take the command (%lu)", GetLastError());
+    }
 }
 
 // The helper's status changed: the state says so (`harness.tide`).

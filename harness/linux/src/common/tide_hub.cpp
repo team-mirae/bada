@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <sys/epoll.h>
+#include <sys/random.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
@@ -18,6 +19,7 @@
 #include <thread>
 
 #include "json.h"
+#include "tide_keys.h"
 
 namespace fs = std::filesystem;
 
@@ -75,6 +77,35 @@ std::optional<int> ReadVersion(const fs::path& hid_device) {
     return std::nullopt;
 }
 
+// The USB device's product name ("HHKB-Hybrid"), from the `product` file of the USB device the HID
+// device belongs to; empty if there is none.
+std::string ReadProduct(const fs::path& hid_device) {
+    std::error_code ec;
+    fs::path p = fs::canonical(hid_device, ec);
+    if (ec) return "";
+    for (int up = 0; up < 4 && !p.empty() && p != p.root_path(); ++up, p = p.parent_path()) {
+        const fs::path file = p / "product";
+        if (!fs::exists(file, ec)) continue;
+        std::string text = ReadFile(file);
+        while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.pop_back();
+        return text;
+    }
+    return "";
+}
+
+// The platform's secure source (§3): getrandom(2), which blocks only until the kernel's pool is
+// ready at boot.
+bool SystemRandom(std::uint8_t* out, size_t size) {
+    size_t got = 0;
+    while (got < size) {
+        const ssize_t n = getrandom(out + got, size - got, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
 std::string Trim(std::string s) {
     while (!s.empty() && (s.back() == '\n' || s.back() == '\0' || s.back() == ' ')) s.pop_back();
     return s;
@@ -85,6 +116,7 @@ std::string Trim(std::string s) {
 struct TideHub::Device {
     std::uint64_t serial = 0;
     std::string node;  // hidraw2
+    std::string product;  // the USB product name, for the menu; may be empty
     fs::path path;     // /dev/hidraw2
     int fd = -1;
     size_t report_size = 0;
@@ -104,6 +136,8 @@ TideHub::TideHub(Options options) : options_(std::move(options)) {
     if (options_.sys_dir.empty()) options_.sys_dir = "/sys/class/hidraw";
     if (options_.dev_dir.empty()) options_.dev_dir = "/dev";
     if (options_.proc_dir.empty()) options_.proc_dir = "/proc";
+    keys_dir_ = options_.keys_dir.empty() ? tide::KeysDir() : options_.keys_dir;
+    if (!options_.random) options_.random = SystemRandom;
     epoll_ = epoll_create1(EPOLL_CLOEXEC);
     timer_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (epoll_ >= 0 && timer_ >= 0) {
@@ -157,7 +191,7 @@ bool TideHub::LoadTranslators() {
         if (!t) {
             if (denied) {
                 problems.push_back({file, why + ".send", "denied",
-                                    "the " + why + " template begins like a request bada-tide never sends (§7)"});
+                                    "the " + why + " template begins like a request bada-tide never sends (§10)"});
             } else {
                 problems.push_back({file, "", "bad-value", why});
             }
@@ -189,6 +223,12 @@ void TideHub::Reload() {
 // Finds the keyboards that match a translator and opens the new ones; forgets the ones gone.
 void TideHub::Scan() {
     last_scan_ = Now();
+    // The keys, read again: a key forgotten or stored by another program counts at once.
+    stored_.clear();
+    for (const tide::Translator& t : translators_) {
+        if (t.major == 2 && tide::LoadKey(keys_dir_, t.id)) stored_.insert(t.id);
+    }
+    for (auto& d : devices_) LoadKeys(*d->link);
     std::set<std::string> present;
     std::error_code ec;
     if (!translators_.empty()) {
@@ -197,7 +237,7 @@ void TideHub::Scan() {
             if (node.rfind("hidraw", 0) == 0) present.insert(node);
         }
     }
-    // Gone: a keyboard that comes back is a new one (bada-tide §3).
+    // Gone: a keyboard that comes back is a new one (bada-tide §5).
     for (auto it = devices_.begin(); it != devices_.end();) {
         Device& d = **it;
         if (d.gone || !present.count(d.node)) {
@@ -221,8 +261,13 @@ void TideHub::Scan() {
         if (!info) continue;
         device.info = *info;
         device.version = ReadVersion(hid);
+        // Every translator that matches the interface: one link tries them in turn (§5).
+        std::vector<tide::Translator> group;
         for (const tide::Translator& t : translators_) {
-            if (!tide::Matches(t.match, device)) continue;
+            if (tide::Matches(t.match, device)) group.push_back(t);
+        }
+        if (!group.empty()) {
+            const tide::Translator& t = group.front();
             const fs::path path = options_.dev_dir / node;
             // Non-exclusively, as hidraw always is: other programs reach the keyboard too.
             const int fd = open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -231,15 +276,17 @@ void TideHub::Scan() {
                 if (unopened_.insert(node).second) {
                     Log(t.id + ": " + path.string() + " can't be opened: " + std::strerror(error));
                 }
-                break;
+                continue;
             }
             auto d = std::make_unique<Device>();
             d->serial = ++serial;
             d->node = node;
+            d->product = ReadProduct(hid);
             d->path = path;
             d->fd = fd;
             d->report_size = static_cast<size_t>(t.match.report_size);
-            d->link = std::make_unique<tide::Link>(t);
+            d->link = std::make_unique<tide::Link>(std::move(group), options_.random);
+            LoadKeys(*d->link);
             Device* raw = d.get();
             d->sender = std::thread([raw] {
                 std::vector<std::uint8_t> out;
@@ -264,10 +311,18 @@ void TideHub::Scan() {
             e.data.u64 = d->serial;
             epoll_ctl(epoll_, EPOLL_CTL_ADD, fd, &e);
             unopened_.erase(node);
-            Log(t.id + ": keyboard found (" + path.string() + ")");
+            std::string ids;
+            for (const tide::Translator& g : d->link->group()) ids += (ids.empty() ? "" : ", ") + g.id;
+            Log(ids + ": keyboard found (" + path.string() + ")");
             devices_.push_back(std::move(d));
-            break;
         }
+    }
+}
+
+// Gives a link the keys bada has for its major-2 translators.
+void TideHub::LoadKeys(tide::Link& link) {
+    for (const tide::Translator& t : link.group()) {
+        if (t.major == 2) link.SetKey(t.id, tide::LoadKey(keys_dir_, t.id));
     }
 }
 
@@ -330,7 +385,7 @@ std::set<std::string> TideHub::RunningPrograms() const {
 }
 
 // Four times a second while a keyboard is linked, after every report and every change: conflicts,
-// hellos, renewals. The running programs are read every tick, so before every hello too (§5).
+// hellos, renewals. The running programs are read every tick, so before every hello too (§7).
 void TideHub::Tick() {
     const std::uint64_t now = Now();
     if (now - last_scan_ >= kScanMs) {
@@ -352,11 +407,15 @@ void TideHub::Tick() {
             Log(link.translator().id + ": send failed");
             link.SendFailed();
         }
-        if (std::optional<std::vector<std::uint8_t>> r = link.Tick(now, link.translator().Running(running), host_)) {
-            Send(*d, std::move(*r));
+        // The conflicts of every translator of the keyboard, not only the one in use.
+        const tide::Translator::Conflict* conflict = nullptr;
+        for (const tide::Translator& t : link.group()) {
+            if (!conflict) conflict = t.Running(running);
         }
+        if (std::optional<std::vector<std::uint8_t>> r = link.Tick(now, conflict, host_)) Send(*d, std::move(*r));
         const std::string note = link.TakeNote();
         if (!note.empty()) Log(link.translator().id + ": " + note);
+        if (const auto result = link.TakePairResult()) Finished(*d, *result);
     }
     PublishStatus();
 }
@@ -375,6 +434,7 @@ void TideHub::ReadFrom(Device& d) {
         const std::optional<tide::Link::Key> key = d.link->Received(Now(), report);
         const std::string note = d.link->TakeNote();
         if (!note.empty()) Log(d.link->translator().id + ": " + note);
+        if (const auto result = d.link->TakePairResult()) Finished(d, *result);
         if (key && options_.key) options_.key(*key);
     }
 }
@@ -406,7 +466,7 @@ void TideHub::Dispatch() {
 void TideHub::SetHost(const tide::Host& host) {
     if (host == host_) return;
     host_ = host;
-    if (!devices_.empty()) Tick();  // renew at once with the new state (§3)
+    if (!devices_.empty()) Tick();  // renew at once with the new state (§5)
 }
 
 void TideHub::PublishStatus() {
@@ -431,9 +491,147 @@ void TideHub::PublishStatus() {
     json::Value status = json::Object();
     status.Set("links", std::move(links)).Set("problems", std::move(problems));
     std::string text = json::Write(status);
-    if (text == status_) return;
+    std::vector<Keyboard> keyboards = Keyboards();
+    if (text == status_ && keyboards == keyboards_) return;
     status_ = std::move(text);
+    keyboards_ = std::move(keyboards);
     if (options_.changed) options_.changed();
+}
+
+// --- pairing (§3)
+
+void TideHub::Say(const std::string& message, bool done) const {
+    Log(message);
+    if (options_.pairing) options_.pairing(message, done);
+}
+
+const tide::Translator* TideHub::Pairable(const std::string& translator) const {
+    for (const tide::Translator& t : translators_) {
+        if (t.id == translator && t.major == 2) return &t;
+    }
+    return nullptr;
+}
+
+// What the menu and the messages call a keyboard: its USB product name, short enough for a menu
+// item (the translator's name says much more), or else the translator's id.
+std::string TideHub::KeyboardName(const std::string& translator) const {
+    for (const auto& d : devices_) {
+        const tide::Translator* p = d->link->Pairable();
+        if (p && p->id == translator && !d->product.empty()) return d->product;
+    }
+    return translator;
+}
+
+std::vector<TideHub::Keyboard> TideHub::Keyboards() const {
+    std::vector<Keyboard> out;
+    for (const tide::Translator& t : translators_) {
+        if (t.major != 2) continue;
+        Keyboard k;
+        k.translator = t.id;
+        k.name = KeyboardName(t.id);
+        k.paired = stored_.count(t.id) > 0;
+        for (const auto& d : devices_) {
+            const tide::Translator* p = d->link->Pairable();
+            if (!p || p->id != t.id) continue;
+            k.connected = true;
+            k.busy = k.busy || d->link->pairing();
+        }
+        out.push_back(std::move(k));
+    }
+    return out;
+}
+
+void TideHub::Pair(const std::string& translator) { StartPair(translator, false); }
+void TideHub::UnpairAll(const std::string& translator) { StartPair(translator, true); }
+
+void TideHub::StartPair(const std::string& translator, bool erase) {
+    const tide::Translator* t = Pairable(translator);
+    if (!t) {
+        Say("No keyboard " + translator + " to pair: its translator isn't in the settings folder.", true);
+        return;
+    }
+    const std::string name = KeyboardName(translator);
+    Device* device = nullptr;
+    for (auto& d : devices_) {
+        const tide::Translator* p = d->link->Pairable();
+        if (p && p->id == translator) device = d.get();
+    }
+    if (!device) {
+        Say(name + " isn't connected.", true);
+        return;
+    }
+    if (device->link->pairing()) {
+        Say(name + ": a pairing runs already. " + std::string(erase ? "Erase" : "Pair") + " again once it ended.", true);
+        return;
+    }
+    if (device->link->phase() == tide::Link::Phase::kConflict) {
+        Say(name + " can't be paired now: a program that uses the same channel is running.", true);
+        return;
+    }
+    // What to do first, before anything is sent (§3.2).
+    std::string prompt = "Hold A S D F (and nothing else) on the keyboard for 2 seconds.";
+    if (!t->security.pairing.empty()) prompt += " (" + name + ": " + t->security.pairing + ".)";
+    prompt = (erase ? "Erasing every pairing on " : "Pairing with ") + name + ". " + prompt;
+    if (!device->link->StartPair(Now(), erase)) {
+        Say(name + " can't be paired now (no secure randomness).", true);
+        return;
+    }
+    Say(prompt, false);
+    Tick();
+}
+
+void TideHub::Finished(Device& d, const tide::Link::PairResult& r) {
+    using Outcome = tide::Link::PairResult::Outcome;
+    const std::string name = KeyboardName(r.translator);
+    std::string error;
+    if (r.outcome == Outcome::kOk && !r.erase) {
+        if (tide::SaveKey(keys_dir_, r.translator, r.key, &error)) {
+            stored_.insert(r.translator);
+            Say("Paired with " + name + ", in slot " + std::to_string(r.key.slot) + ".", true);
+        } else {
+            Say("Paired with " + name + " in slot " + std::to_string(r.key.slot) +
+                    ", but bada couldn't keep the key (" + error + "): pair it again.",
+                true);
+        }
+    } else if (r.outcome == Outcome::kOk) {
+        // Every key on the keyboard is gone: bada's too (§3).
+        tide::ForgetKey(keys_dir_, r.translator, &error);
+        stored_.erase(r.translator);
+        Say("Every pairing on " + name + " is erased. Pair it again to use it.", true);
+    } else {
+        const std::string what = r.erase ? "Nothing on " + name + " was erased" : name + " wasn't paired";
+        switch (r.outcome) {
+            case Outcome::kTimeout: Say(what + ": it wasn't confirmed on the keyboard within 60 s.", true); break;
+            case Outcome::kFull:
+                Say(what + ": every slot on the keyboard is used. Erase All Pairings frees them.", true);
+                break;
+            case Outcome::kBlocked:
+                Say(what + ": the keyboard refuses tide now (another program used its channel, or tide is off "
+                           "in its current mode).",
+                    true);
+                break;
+            case Outcome::kConflict: Say(what + ": " + r.conflict + " started, which uses the same channel.", true); break;
+            default: Say(what + ": the keyboard answered " + r.status + ".", true); break;
+        }
+    }
+    // Another keyboard of the same model shares the key (§3).
+    for (auto& other : devices_) {
+        if (other.get() != &d) LoadKeys(*other->link);
+    }
+    PublishStatus();
+}
+
+void TideHub::Forget(const std::string& translator) {
+    const std::string name = KeyboardName(translator);
+    std::string error;
+    if (!tide::ForgetKey(keys_dir_, translator, &error)) {
+        Say("bada couldn't forget its key for " + name + ": " + error, true);
+        return;
+    }
+    stored_.erase(translator);
+    for (auto& d : devices_) d->link->SetKey(translator, std::nullopt);
+    Say("bada forgot its key for " + name + ". The keyboard keeps the slot until Erase All Pairings.", true);
+    Tick();
 }
 
 }  // namespace bada
