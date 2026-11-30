@@ -269,8 +269,9 @@ majors work: 1, the open lease, and 2, where only a paired harness gets a lease.
   same keyboard, which is tried again every minute.
 - **The key** is kept in `%LOCALAPPDATA%\bada\tide-keys\<translator id>.bin`: the slot byte and
   the 32 bytes of K, encrypted with DPAPI for the user (`CryptProtectData`). Any program of the same
-  user can still decrypt it. Forget deletes the file; the keyboard keeps the slot until Erase All
-  Pairings. One key per translator, so two keyboards of the same model share it: pairing the second
+  user can still decrypt it. Forget deletes the file, and frees the key's slot on a connected
+  keyboard that can (`unpair`: hello, then unpair, within 5 s); otherwise the keyboard keeps the
+  slot until Erase All Pairings. One key per translator, so two keyboards of the same model share it: pairing the second
   replaces the first's.
 - **What it takes.** The language keys the key table binds, never Caps Lock, and only while a text
   service of bada has the keyboard focus (its state is published with focus and its program is in

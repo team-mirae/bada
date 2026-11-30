@@ -1,7 +1,7 @@
 {
   "format": "bada-tide-translator/1",
   "id": "ikarosu",
-  "name": "ikarosu on the HHKB Professional HYBRID Type-S, JIS, tide v2 (team-mirae/ikarosu 8082dae, main)",
+  "name": "ikarosu on the HHKB Professional HYBRID Type-S, JIS, tide v2.1 (team-mirae/ikarosu 34183b7, main)",
   "match": {
     "vendor_id": 1278,
     "product_id": 34,
@@ -11,7 +11,7 @@
   },
   "version": {
     "major": 2,
-    "minor": 0
+    "minor": 1
   },
   "security": {
     "scheme": "paired-hmac-sha256-chacha20",
@@ -26,6 +26,10 @@
   "unpair_all": {
     "send": "AA AA F1 21 00",
     "reply": "55 55 F1 {status} 21 {len}"
+  },
+  "unpair": {
+    "send": "AA AA F1 22 11 {slot} {tag:16}",
+    "reply": "55 55 F1 {status} 22 {len}"
   },
   "hello": {
     "send": "AA AA F1 01 12 {major} {minor} {nh:16}",
@@ -60,7 +64,8 @@
     "features": {
       "keys": 1,
       "take": 16,
-      "paired": 32
+      "paired": 32,
+      "unpair": 64
     },
     "usage": {
       "Backquote": 53,

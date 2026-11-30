@@ -135,7 +135,7 @@ TIDE_DENY_VIA = ["05", "07", "0B", "0C", "12", "13"]
 
 def tide_refused(translator):
     """The send template that bada-tide §10 refuses, or None."""
-    for msg in ("pair", "unpair_all", "hello", "auth", "state"):
+    for msg in ("pair", "unpair_all", "unpair", "hello", "auth", "state"):
         if msg not in translator:
             continue
         send = translator[msg]["send"].upper()

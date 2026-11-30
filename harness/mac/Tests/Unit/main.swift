@@ -611,6 +611,8 @@ final class TideKeyboard {
     var presence = false
     var blocked = false
     var major = 2
+    /// v2.1's unpair one (features bit 6); false: a v2.0 keyboard.
+    var unpairOne = true
     private var nonces: UInt8 = 0
     private var nk: [UInt8] = []
     private var nh: [UInt8]?
@@ -649,7 +651,7 @@ final class TideKeyboard {
             held = false
             return reply(0x21, 0)
         case (0x01, 18):
-            let version: [UInt8] = [2, 0, 0x31, 0xB8, 0x0B]
+            let version: [UInt8] = unpairOne ? [2, 1, 0x71, 0xB8, 0x0B] : [2, 0, 0x31, 0xB8, 0x0B]
             if p[0] != 2 { return reply(1, 1, version) }
             if blocked { return reply(1, 4, version) }
             nonces &+= 1
@@ -669,6 +671,16 @@ final class TideKeyboard {
                 return reply(2, 0, [0xB8, 0x0B])
             }
             return reply(2, 6)
+        case (0x22, 17) where unpairOne:
+            guard let n = nh else { return reply(0x22, 2) }
+            nh = nil
+            let s = Int(p[0])
+            if s < 4, let k = slots[s], TideCrypto.equal(TideCrypto.unpairTag(key: k, nk: nk, nh: n), Array(p[1..<17])) {
+                slots[s] = nil
+                held = false
+                return reply(0x22, 0)
+            }
+            return reply(0x22, 6)
         case (0x03, 20):
             guard held, let kmac, let kenc else { return reply(3, 2) }
             let c = UInt32(p[0]) | UInt32(p[1]) << 8 | UInt32(p[2]) << 16 | UInt32(p[3]) << 24
@@ -718,7 +730,7 @@ do {
     check(link.translator.id == "ikarosu", "tide link: the major-2 translator goes first")
     var t: TimeInterval = 0
     tideRun(link, kb, from: &t, for: 0.2)
-    check(link.phase == .held && kb.held && link.published["version"] as? String == "2.0" && link.published["paired"] as? Bool == true, "tide link: a paired session is held")
+    check(link.phase == .held && kb.held && link.published["version"] as? String == "2.1" && link.published["paired"] as? Bool == true, "tide link: a paired session is held")
     check(kb.take == 0x28 && link.take == ["KanaMode", "Lang1"], "tide link: the keys to take go once the session is verified")
     link.receive(kb.event(0x88, down: true, mods: 0x02), now: t)
     link.receive(kb.event(0x88, down: false), now: t)
@@ -823,6 +835,50 @@ do {
     t = 0
     tideRun(l3, slow, from: &t, for: 61)
     check(l3.outcome?.outcome == .timeout && l3.phase == .unpaired, "tide link: no chord within 60 s: timeout")
+}
+
+do {
+    // Forget this keyboard (§3): unpair frees the slot, so pairing again takes the same one.
+    let k: [UInt8] = Array(0x60...0x7F), other = [UInt8](repeating: 9, count: 32)
+    let kb = TideKeyboard()
+    kb.slots[0] = other
+    kb.slots[1] = k
+    let link = TideLink(candidates: [tideV2], keys: ["ikarosu": TideKey(slot: 1, key: k)], random: tideRandomBytes)
+    var t: TimeInterval = 0
+    tideRun(link, kb, from: &t, for: 0.5)
+    check(link.phase == .held, "tide forget: held before")
+    link.stored = []
+    link.forget("ikarosu", now: t)
+    check(link.paired, "tide forget: the key stays until the keyboard answers")
+    tideRun(link, kb, from: &t, for: 0.5)
+    check(kb.slots[1] == nil && kb.slots[0] == other && !link.paired && link.phase == .unpaired
+          && link.stored.count == 1 && link.stored[0].key == nil,
+          "tide forget: unpair freed slot 1 only, the key is dropped (\(link.notes.suffix(1)))")
+    kb.presence = true
+    link.startPairing("ikarosu", erase: false, now: t)
+    tideRun(link, kb, from: &t, for: 0.5)
+    check(link.outcome?.outcome == .paired(slot: 1), "tide forget: pairing again reuses slot 1")
+    // A v2.0 keyboard has no unpair one: the key is dropped, the slot kept.
+    let old = TideKeyboard()
+    old.unpairOne = false
+    old.slots[2] = k
+    let l2 = TideLink(candidates: [tideV2], keys: ["ikarosu": TideKey(slot: 2, key: k)], random: tideRandomBytes)
+    t = 0
+    tideRun(l2, old, from: &t, for: 0.5)
+    l2.forget("ikarosu", now: t)
+    tideRun(l2, old, from: &t, for: 0.5)
+    check(!l2.paired && old.slots[2] == k && !old.sent.contains { $0[3] == 0x22 },
+          "tide forget: v2.0 keyboard: key dropped, slot kept, no unpair sent")
+    // No answer (unplugged): dropped after 5 s.
+    let gone = TideKeyboard()
+    gone.slots[0] = k
+    let l3 = TideLink(candidates: [tideV2], keys: ["ikarosu": TideKey(slot: 0, key: k)], random: tideRandomBytes)
+    t = 0
+    l3.forget("ikarosu", now: t)
+    tideRun(l3, gone, from: &t, for: 4, answer: false)
+    check(l3.paired, "tide forget: no answer: the key is kept for 5 s")
+    tideRun(l3, gone, from: &t, for: 1.2, answer: false)
+    check(!l3.paired, "tide forget: no answer: dropped after 5 s")
 }
 
 do {

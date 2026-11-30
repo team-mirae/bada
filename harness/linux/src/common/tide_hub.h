@@ -71,7 +71,7 @@ public:
         std::string translator, name;
         bool connected = false;  // a keyboard of it is linked: Pair and UnpairAll can go
         bool paired = false;     // bada has its key: Forget can go
-        bool busy = false;       // a pairing runs on it
+        bool busy = false;       // a pairing, or a forget's unpair, runs on it
         bool operator==(const Keyboard& o) const {
             return translator == o.translator && name == o.name && connected == o.connected && paired == o.paired &&
                    busy == o.busy;
@@ -101,6 +101,7 @@ private:
     void PublishStatus();
     void StartPair(const std::string& translator, bool erase);
     void Finished(Device& d, const tide::Link::PairResult& result);
+    void Forgotten(const tide::Link::Forgotten& forgotten);
     void LoadKeys(tide::Link& link);
     void Say(const std::string& message, bool done) const;
     const tide::Translator* Pairable(const std::string& translator) const;

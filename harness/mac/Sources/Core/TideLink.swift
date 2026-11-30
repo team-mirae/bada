@@ -95,6 +95,8 @@ final class TideLink {
         var lastSent: TimeInterval
     }
     private var pairing: Pairing?
+    /// Forget this keyboard (§3): the translator whose slot is being freed, and since when.
+    private var forgetting: (id: String, started: TimeInterval)?
 
     init(candidates: [TideTranslator], keys: [String: TideKey], random: @escaping (Int) -> [UInt8]) {
         precondition(!candidates.isEmpty)
@@ -204,9 +206,28 @@ final class TideLink {
         finish(p.id, .cancelled, now: now)
     }
 
-    /// Drops the harness's key for a translator (§3, "Forget this keyboard").
+    /// Forget this keyboard (§3): frees the harness's slot with `unpair` where the keyboard can,
+    /// then drops the key. Without `unpair` (or while pairing) the key is dropped at once.
     func forget(_ id: String, now: TimeInterval) {
         guard keys[id] != nil else { return }
+        guard pairing == nil, forgetting == nil, !rejected.contains(id),
+              let i = candidates.firstIndex(where: { $0.id == id && $0.isPaired && $0.unpair != nil }) else {
+            drop(id, now: now)
+            return
+        }
+        endSession()
+        index = i
+        phase = .connecting
+        slot = keys[id]!.slot
+        unanswered = 0
+        lastSentAt = -.infinity
+        forgetting = (id, now)
+    }
+
+    /// Drops the key, and starts again without it.
+    private func drop(_ id: String, note: String? = nil, now: TimeInterval) {
+        if let note { notes.append("\(id): \(note)") }
+        forgetting = nil
         keys[id] = nil
         stored.append((id, nil))
         if pairing == nil { restart(from: 0, now: now) }
@@ -234,6 +255,10 @@ final class TideLink {
             pairing?.lastSent = now
             outstanding = (p.erase ? "unpair" : "pair", now)
             return r
+        }
+        if let f = forgetting, now - f.started > 5 {
+            drop(f.id, note: "no answer to unpair; the keyboard keeps the slot until Erase all pairings", now: now)
+            return nil
         }
         // §7: a conflicting program runs: no hello, no renewal (the lease runs out by itself).
         if let c = candidates.lazy.flatMap(\.conflicts).first(where: { !running.isDisjoint(with: $0.bundleIDs) }) {
@@ -283,6 +308,16 @@ final class TideLink {
             return renew(now: now, host: host, canSend: canSend)
         }
         guard canSend else { return nil }
+        if let f = forgetting, authPending, let nk, let key = keys[f.id] {
+            authPending = false
+            guard features.contains("unpair") else {
+                drop(f.id, note: "the keyboard can't unpair one key; it keeps the slot until Erase all pairings", now: now)
+                return nil
+            }
+            outstanding = ("unpair-one", now)
+            lastSentAt = now
+            return t.unpairReport(slot: key.slot, tag: TideCrypto.unpairTag(key: key.key, nk: nk, nh: nh))
+        }
         if t.isPaired, authPending, let nk, let key = keys[t.id] {
             authPending = false
             outstanding = ("auth", now)
@@ -507,6 +542,11 @@ final class TideLink {
             case "blocked": finish(p.id, .blocked, now: now)
             default: finish(p.id, .failed(status), now: now)
             }
+        case .unpair(let status):
+            guard let f = forgetting, answered("unpair-one", now: now) else { return }
+            outstanding = nil
+            drop(f.id, note: status == "ok" ? "slot \(slot) freed on the keyboard"
+                 : "unpair answered \(status); the keyboard keeps the slot until Erase all pairings", now: now)
         case .other:
             break
         }

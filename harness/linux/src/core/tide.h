@@ -86,7 +86,7 @@ struct Host {
 // What a report from the keyboard is. On major 2 the encrypted parts are left as they came
 // (`enc`): only the link has the key.
 struct Incoming {
-    enum class Kind { kOther, kHello, kAuth, kState, kKey, kPair, kUnpair } kind = Kind::kOther;
+    enum class Kind { kOther, kHello, kAuth, kState, kKey, kPair, kUnpairAll, kUnpair } kind = Kind::kOther;
     std::string status;               // every reply
     std::set<std::string> features;   // kHello
     int lease_ms = 3000;              // kHello
@@ -127,7 +127,8 @@ struct Translator {
     int major = 1, minor = 0;
     Security security;  // major 2
     Template hello_send, hello_reply, state_send, state_reply, key_recv;
-    std::optional<Template> auth_send, auth_reply, pair_send, pair_reply, unpair_send, unpair_reply;  // major 2
+    std::optional<Template> auth_send, auth_reply, pair_send, pair_reply, unpair_all_send, unpair_all_reply;  // major 2
+    std::optional<Template> unpair_send, unpair_reply;  // major 2, optional: erases one key (§3)
     std::map<std::string, int> status, mode, features, usage, take, edge;
     int profile_none = 255;
     int dropped = 0;
@@ -149,6 +150,8 @@ struct Translator {
     Bytes Auth(int slot, const Bytes& tag) const;
     Bytes Pair(const Bytes& key) const;
     Bytes UnpairAll() const;
+    // Empty when the translator has no `unpair`.
+    Bytes Unpair(int slot, const Bytes& tag) const;
     // A report from the keyboard.
     Incoming Read(const Bytes& report) const;
     // Major 2: a key event's decrypted bytes (usage edge mods time_ms:le32 flags) into `in`. False:
@@ -224,6 +227,19 @@ public:
     // A pairing that ended since the last call.
     std::optional<PairResult> TakePairResult();
 
+    // Forget this keyboard (§3), once the hub deleted the key: frees the key's slot on the keyboard
+    // with `unpair` (hello, then unpair with the stored slot), then drops the key, on any answer,
+    // when the keyboard can't, or after 5 s. True when the unpair is tried: its end comes back
+    // from TakeForgotten. False: the key is dropped at once (no `unpair` in the translator, a
+    // pairing runs, a conflict, or no key the keyboard knows).
+    bool Forget(std::uint64_t now, const std::string& translator);
+    bool forgetting() const { return forget_.has_value(); }
+    struct Forgotten {
+        std::string translator;
+        bool freed = false;  // the keyboard erased the key's slot
+    };
+    std::optional<Forgotten> TakeForgotten();
+
     // The translator in use, or being tried.
     const Translator& translator() const { return group_[current_]; }
     const std::vector<Translator>& group() const { return group_; }
@@ -252,6 +268,10 @@ private:
         std::optional<std::uint64_t> last_sent;
         Bytes key;
     };
+    struct ForgetRun {
+        std::string translator;
+        std::uint64_t started = 0;
+    };
 
     bool V2() const { return translator().major == 2; }
     std::vector<size_t> Candidates() const;
@@ -267,6 +287,7 @@ private:
     std::optional<Bytes> Renew(std::uint64_t now, const Host& host);
     std::optional<Bytes> PairTick(std::uint64_t now);
     void FinishPair(PairResult::Outcome outcome, const std::string& status = {});
+    void Drop(const std::string& why, bool freed);
     std::optional<Key> ReceivedV1(std::uint64_t now, const Incoming& in);
     std::optional<Key> ReceivedV2(std::uint64_t now, Incoming in);
     std::optional<Key> RunKey(const Incoming& in);
@@ -304,6 +325,8 @@ private:
     std::vector<Request> outstanding_;
     std::optional<PairRun> pair_;
     std::optional<PairResult> pair_result_;
+    std::optional<ForgetRun> forget_;
+    std::optional<Forgotten> forgotten_;
 
     std::string note_;
 };

@@ -141,8 +141,8 @@ struct TideTranslator {
     var minor: Int
     var hello, state: Message
     var keyRecv: TideTemplate
-    /// Major 2 only.
-    var pair, unpairAll, auth: Message?
+    /// Major 2 only; `unpair` is optional.
+    var pair, unpairAll, auth, unpair: Message?
     /// Major 2: what the user does to confirm a pairing, and how many keys the keyboard keeps.
     var pairing: String
     var slots: Int
@@ -220,9 +220,10 @@ struct TideTranslator {
             pair = try message("pair")
             unpairAll = try message("unpair_all")
             auth = try message("auth")
+            unpair = o["unpair"] == nil ? nil : try message("unpair")
             needed = ["ok", "unsupported", "no-session", "bad-value", "blocked", "presence-needed", "auth-failed"]
         } else {
-            for k in ["security", "pair", "unpair_all", "auth"] where o[k] != nil { throw Problem.invalid("\(k) is only for tide major 2") }
+            for k in ["security", "pair", "unpair_all", "unpair", "auth"] where o[k] != nil { throw Problem.invalid("\(k) is only for tide major 2") }
             pairing = ""
             slots = 0
             needed = ["ok", "unsupported", "no-lease", "bad-value", "blocked"]
@@ -263,7 +264,9 @@ struct TideTranslator {
             ("state.send", state.send, "ctr", 4), ("state.send", state.send, "tag", 12), ("state.reply", state.reply, "enc", 6),
             ("key.recv", keyRecv, "seq", 4), ("key.recv", keyRecv, "enc", 8),
         ]
-        for (what, t, field, width) in need where t?.width(of: field) != width {
+        let optional: [(String, TideTemplate?, String, Int)] = unpair == nil ? [] :
+            [("unpair.send", unpair?.send, "slot", 1), ("unpair.send", unpair?.send, "tag", 16), ("unpair.reply", unpair?.reply, "status", 1)]
+        for (what, t, field, width) in need + optional where t?.width(of: field) != width {
             throw Problem.invalid("\(what) needs {\(field)} of \(width) byte\(width == 1 ? "" : "s")")
         }
         for (what, t) in [("hello.reply", hello.reply), ("state.reply", state.reply), ("auth.reply", auth!.reply),
@@ -274,7 +277,7 @@ struct TideTranslator {
 
     /// Every send template, by message name.
     var sends: [(String, TideTemplate)] {
-        [("pair", pair?.send), ("unpair_all", unpairAll?.send), ("hello", hello.send), ("auth", auth?.send), ("state", state.send)]
+        [("pair", pair?.send), ("unpair_all", unpairAll?.send), ("unpair", unpair?.send), ("hello", hello.send), ("auth", auth?.send), ("state", state.send)]
             .compactMap { name, t in t.map { (name, $0) } }
     }
 
@@ -331,6 +334,9 @@ struct TideTranslator {
 
     func pairReport(key: [UInt8]) -> [UInt8]? { pair?.send.encode([:], bytes: ["key": key], size: size) }
     func unpairAllReport() -> [UInt8]? { unpairAll?.send.encode([:], size: size) }
+    func unpairReport(slot: Int, tag: [UInt8]) -> [UInt8]? {
+        unpair?.send.encode(["slot": slot], bytes: ["tag": tag], size: size)
+    }
 
     /// What a report from the keyboard is, before any cryptography.
     enum Incoming: Equatable {
@@ -339,6 +345,7 @@ struct TideTranslator {
         case state(status: String, enc: [UInt8])
         case pair(status: String, slot: Int)
         case unpairAll(status: String)
+        case unpair(status: String)
         /// A key event in the clear: major 1's, or major 2's once decrypted (TideLink).
         case key(code: String, down: Bool, mods: Mods, seq: Int, dropped: Bool)
         /// Major 2's key event as it comes: the counter and the encrypted fields.
@@ -364,6 +371,7 @@ struct TideTranslator {
         if let f = auth?.reply.decode(report) { return .auth(status: statusName(f["status"]), leaseMs: f["remaining_ms"] ?? 3000) }
         if let f = pair?.reply.decode(report) { return .pair(status: statusName(f["status"]), slot: f["slot"] ?? 0) }
         if let f = unpairAll?.reply.decode(report) { return .unpairAll(status: statusName(f["status"])) }
+        if let f = unpair?.reply.decode(report) { return .unpair(status: statusName(f["status"])) }
         return .other
     }
 

@@ -59,6 +59,8 @@ harness that does says so in its state (`harness.tide`, §9 below). The words **
 | `pair` reply | 2 | keyboard → harness | status; the slot K is stored in |
 | `unpair_all` | 2 | harness → keyboard | erase every key; only on the user's action (§3) |
 | `unpair_all` reply | 2 | keyboard → harness | status |
+| `unpair` | 2, optional | harness → keyboard | the slot and a tag that proves the harness holds its K: erase that one key (§3) |
+| `unpair` reply | 2, optional | keyboard → harness | status |
 | `hello` | 1, 2 | harness → keyboard | tide version; on 2 also a random challenge `Nh`, 16 bytes |
 | `hello` reply | 1, 2 | keyboard → harness | status, tide version, features, lease length; on 2 also the keyboard's nonce `Nk` and `Nh`'s first 4 bytes |
 | `auth` | 2 | harness → keyboard | the slot and a tag that proves the harness holds K |
@@ -70,7 +72,8 @@ harness that does says so in its state (`harness.tide`, §9 below). The words **
 - **Versions.** `hello` carries the major and minor the harness speaks to this keyboard (the
   translator's). A keyboard with another major refuses it (`unsupported`).
 - **Features**, in the `hello` reply, are what the keyboard can do: `keys` (it sends `key` events),
-  `take` (§6) and, on 2, `paired`. A harness ignores the ones it doesn't know.
+  `take` (§6) and, on 2, `paired` and `unpair` (it erases one key on `unpair`, §3). A harness
+  ignores the ones it doesn't know.
 - **Status** of a reply: `ok`; `unsupported` (another major, a request the keyboard doesn't know);
   `no-session` (major 1 calls it `no-lease`: `state` with no lease, or `auth` with no challenge: send
   `hello`); `bad-value` (also: every pairing slot is used); `blocked` (§7: another program used the
@@ -106,8 +109,13 @@ its interface, for a connected keyboard whose translator is on.
 same retries. It removes every harness's key from the keyboard, so every paired harness has to pair
 again. On `ok` the harness drops its own key.
 
-**Forget this keyboard** drops the harness's key only. The keyboard keeps the slot until
-**Erase all pairings**.
+**Forget this keyboard** frees the harness's slot on the keyboard where it can, then drops the key.
+When the translator has `unpair` and the keyboard is connected, the harness sends `hello` (§4) and,
+if the reply's features include `unpair`, `unpair` with the stored slot and
+`tag = HMAC(K, "tide-unpair" ‖ Nk ‖ Nh)[0..16]`. Holding K is the proof, so no physical confirmation
+is asked for, and it can only erase the harness's own key. Whatever the answer, and after 5 s without
+one, the harness drops K. Where the keyboard can't unpair one key (no `unpair`, not connected, or no
+answer), it keeps the slot until **Erase all pairings**, and pairing again uses another slot.
 
 **Where K is kept.** Never in the settings folder (it is meant to be read, copied and shared). Each
 harness uses what its platform offers to keep it from other programs:
@@ -231,10 +239,11 @@ it. A major-2 translator:
 ```json
 {"format": "bada-tide-translator/1", "id": "ikarosu", "name": "ikarosu (HHKB Professional HYBRID Type-S, JIS)",
  "match": {"vendor_id": 1278, "product_id": 34, "usage_page": 65280, "usage": 1, "report_size": 64},
- "version": {"major": 2, "minor": 0},
+ "version": {"major": 2, "minor": 1},
  "security": {"scheme": "paired-hmac-sha256-chacha20", "pairing": "A S D F held 2 s, nothing else", "slots": 4},
  "pair": {"send": "AA AA F1 20 20 {key:32}", "reply": "55 55 F1 {status} 20 {len} {slot}"},
  "unpair_all": {"send": "AA AA F1 21 00", "reply": "55 55 F1 {status} 21 {len}"},
+ "unpair": {"send": "AA AA F1 22 11 {slot} {tag:16}", "reply": "55 55 F1 {status} 22 {len}"},
  "hello": {"send": "AA AA F1 01 12 {major} {minor} {nh:16}",
            "reply": "55 55 F1 {status} 01 {len} {major} {minor} {features} {lease_ms:le16} {nk:16} {nh_echo:4}"},
  "auth": {"send": "AA AA F1 02 11 {slot} {tag:16}", "reply": "55 55 F1 {status} 02 {len} {remaining_ms:le16}"},
@@ -244,7 +253,7 @@ it. A major-2 translator:
  "values": {"status": {"ok": 0, "unsupported": 1, "no-session": 2, "bad-value": 3, "blocked": 4,
                        "presence-needed": 5, "auth-failed": 6},
             "mode": {"muhenkan": 0, "henkan": 1}, "profile_none": 255,
-            "features": {"keys": 1, "take": 16, "paired": 32},
+            "features": {"keys": 1, "take": 16, "paired": 32, "unpair": 64},
             "usage": {"Backquote": 53, "NonConvert": 139, "Convert": 138, "KanaMode": 136,
                       "Lang2": 145, "Lang1": 144, "CapsLock": 57},
             "take": {"Backquote": 1, "NonConvert": 2, "Convert": 4, "KanaMode": 8,
@@ -275,7 +284,7 @@ A major-1 translator has `hello`, `state` and `key` only, with v1's fields and `
   a reply's length byte can be a field: a reply with an error carries less data.
 - **Fields** of major 2: `pair` sends `key` and reads `slot`; `hello` sends `major`, `minor`, `nh`
   and reads `major`, `minor`, `features`, `lease_ms`, `nk`, `nh_echo`; `auth` sends `slot`, `tag` and
-  reads `remaining_ms`; `state` sends `ctr`, `mode`, `profile`, `caps`, `take`, `tag` and reads `enc`;
+  reads `remaining_ms`; `unpair` (optional) sends `slot`, `tag`; `state` sends `ctr`, `mode`, `profile`, `caps`, `take`, `tag` and reads `enc`;
   `key` reads `seq` and `enc`. Every reply reads `status`. The plaintexts of `enc` are §4's.
 - **`values`** maps the messages' words to the keyboard's numbers. `mods: "hid"` means the HID
   modifier byte (bit 0 left Control … bit 7 right GUI).
@@ -315,8 +324,8 @@ Like the rest of the state, it is read-only and never saved.
 
 ## 10. Safety
 
-- A harness sends a keyboard only `hello`, `state`, `auth` and, on the user's action, `pair` and
-  `unpair_all`, built from the translator's `send` templates. A translator can't add a message.
+- A harness sends a keyboard only `hello`, `state`, `auth` and, on the user's action, `pair`,
+  `unpair_all` and `unpair`, built from the translator's `send` templates. A translator can't add a message.
 - A harness **must** refuse a translator whose `send` templates begin like a known dangerous
   request: PFU's firmware update and settings writes (`AA AA E0`–`E7`, `AA AA 86`, `AA AA 04`,
   `AA AA 07`, `AA AA 08`, `AA AA D0`) and VIA's keymap and bootloader requests (`05`, `07`, `0B`,

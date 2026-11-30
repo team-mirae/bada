@@ -340,10 +340,10 @@ void TranslatorsV2() {
     bool denied = false;
     const std::string text = ReadFile(std::string(BADA_ROOT) + "/tide/ikarosu.json");
     const auto t = Translator::Parse(text, &why, &denied);
-    Check(t && t->major == 2 && t->minor == 0 && t->security.slots == 4 && t->pair_send && t->auth_send,
+    Check(t && t->major == 2 && t->minor == 1 && t->security.slots == 4 && t->pair_send && t->auth_send && t->unpair_send,
           "the repository's ikarosu is major 2: " + why);
     Check(t->security.pairing == "A S D F held 2 s, nothing else", "what pairing asks for");
-    CheckEq(t->ShortName(), "ikarosu on the HHKB Professional HYBRID Type-S, JIS, tide v2", "its name for a menu");
+    CheckEq(t->ShortName(), "ikarosu on the HHKB Professional HYBRID Type-S, JIS, tide v2.1", "its name for a menu");
     Check(t->status.at("no-session") == 2 && t->status.at("presence-needed") == 5, "its statuses");
     const auto v1 = Translator::Parse(ReadFile(std::string(BADA_ROOT) + "/tide/ikarosu-v1.json"), &why, &denied);
     Check(v1 && v1->major == 1 && v1->status.at("no-session") == 2 && !v1->status.count("no-lease"),
@@ -364,10 +364,16 @@ void TranslatorsV2() {
 
     // The reports, as ikarosu_tide.c has them.
     const tide::Bytes nh = Hex("000102030405060708090a0b0c0d0e0f");
-    Check(t->Hello(nh) == Report({0xAA, 0xAA, 0xF1, 0x01, 0x12, 2, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}),
+    Check(t->Hello(nh) == Report({0xAA, 0xAA, 0xF1, 0x01, 0x12, 2, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}),
           "hello with Nh");
     Check(t->Auth(3, tide::Bytes(16, 0xEE))[5] == 3 && t->Auth(3, tide::Bytes(16, 0xEE))[21] == 0xEE, "auth");
     Check(t->UnpairAll() == Report({0xAA, 0xAA, 0xF1, 0x21, 0}), "unpair_all");
+    Check(t->Unpair(2, tide::Bytes(16, 0xEE)) == Report({0xAA, 0xAA, 0xF1, 0x22, 0x11, 2, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE,
+                                                          0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE}),
+          "unpair: the slot and the tag");
+    Check(t->Read(Report({0x55, 0x55, 0xF1, 0, 0x22, 0})).kind == Incoming::Kind::kUnpair &&
+              t->Read(Report({0x55, 0x55, 0xF1, 0, 0x21, 0})).kind == Incoming::Kind::kUnpairAll,
+          "an unpair reply isn't unpair_all's");
     const tide::Bytes st = t->State({1, 255, 0, 6}, 0x01020304, tide::Bytes(12, 0x77));
     Check(st == Report({0xAA, 0xAA, 0xF1, 0x03, 0x14, 4, 3, 2, 1, 1, 255, 0, 6, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77,
                         0x77, 0x77, 0x77, 0x77, 0x77, 0x77}),
@@ -383,6 +389,7 @@ void TranslatorsV2() {
     for (const auto& [from, to] : std::vector<std::pair<std::string, std::string>>{
              {"AA AA F1 20 20 {key:32}", "AA AA E0 20 20 {key:32}"},
              {"AA AA F1 21 00", "AA AA 86 21 00"},
+             {"AA AA F1 22 11 {slot}", "AA AA E1 22 11 {slot}"},
              {"AA AA F1 02 11 {slot}", "AA AA D0 02 11 {slot}"}}) {
         std::string bad = text;
         bad.replace(bad.find(from), from.size(), to);
@@ -392,7 +399,10 @@ void TranslatorsV2() {
     // Fields: sizes as §4 has them, and no field bada can't fill in a send.
     for (const auto& [from, to] : std::vector<std::pair<std::string, std::string>>{
              {"{nh:16}", "{nh:15}"}, {"{tag:12}", "{tag:16}"}, {"{key:32}", "{key}"},
-             {"AA AA F1 21 00", "AA AA F1 21 {len}"}, {"{nk:16} {nh_echo:4}", "{nk:16}"}, {"{ctr:le32}", "{ctr}"}}) {
+             {"AA AA F1 21 00", "AA AA F1 21 {len}"}, {"{nk:16} {nh_echo:4}", "{nk:16}"}, {"{ctr:le32}", "{ctr}"},
+             {"AA AA F1 22 11 {slot} {tag:16}", "AA AA F1 22 11 {slot} {tag:12}"},
+             {"AA AA F1 22 11 {slot} {tag:16}", "AA AA F1 22 11 {tag:16}"},
+             {"55 55 F1 {status} 22 {len}", "55 55 F1 22 {len}"}}) {
         std::string bad = text;
         bad.replace(bad.find(from), from.size(), to);
         Check(!Translator::Parse(bad, &why, &denied).has_value() && !denied, to + " is invalid: " + why);
@@ -403,6 +413,19 @@ void TranslatorsV2() {
     bad = text;
     bad.replace(bad.find("paired-hmac"), 11, "unpaired-x");
     Check(!Translator::Parse(bad, &why, &denied).has_value(), "an unknown scheme: " + why);
+    // unpair is optional on major 2, and major 2's only.
+    bad = text;
+    const size_t from = bad.find("  \"unpair\": {"), to = bad.find("\"hello\"");
+    bad.erase(from, to - from);
+    const auto without = Translator::Parse(bad, &why, &denied);
+    Check(without && !without->unpair_send && without->Unpair(0, tide::Bytes(16, 0)).empty(),
+          "a translator without unpair: " + why);
+    const std::string v1text = ReadFile(std::string(BADA_ROOT) + "/tide/ikarosu-v1.json");
+    bad = v1text;
+    bad.insert(bad.rfind('}'),
+               ", \"unpair\": {\"send\": \"AA AA F1 22 11 {slot} {tag:16}\", \"reply\": \"55 55 F1 {status} 22 {len}\"}");
+    Check(!Translator::Parse(bad, &why, &denied).has_value() && why.find("unpair") != std::string::npos,
+          "unpair on major 1 is refused: " + why);
 }
 
 // --- major 2: a keyboard of the test's own
@@ -416,6 +439,7 @@ public:
     static constexpr unsigned kSlots = 4, kQueue = 6;
 
     int major = 2;
+    bool unpair_one = true;                 // v2.1's unpair (features bit 6); false: a v2.0 keyboard
     std::array<tide::Bytes, kSlots> slots;  // empty: free
     bool presence = false;                  // A S D F held 2 s
     int handled = 0;                        // requests answered
@@ -448,7 +472,7 @@ public:
                 EndSession();
             }
         } else if (sub == 0x01 && len == 18) {
-            out[0] = static_cast<std::uint8_t>(major), out[1] = 0, out[2] = 0x31;
+            out[0] = static_cast<std::uint8_t>(major), out[1] = unpair_one ? 1 : 0, out[2] = unpair_one ? 0x71 : 0x31;
             Put16(out + 3, kLease);
             n = 5;
             if (in[0] != major) {
@@ -464,7 +488,8 @@ public:
                 n = 25;
                 st = 0;
             }
-        } else if (sub == 0x02 && len == 17) {
+        } else if ((sub == 0x02 || (sub == 0x22 && unpair_one)) && len == 17) {
+            // auth, unpair one: the same proof, another label
             if (Blocked(now)) {
                 st = 4;
             } else if (!challenge_) {
@@ -474,8 +499,12 @@ public:
                 st = 6;
                 if (in[0] < kSlots && !slots[in[0]].empty()) {
                     const tide::Bytes& k = slots[in[0]];
-                    const auto tag = tide::crypto::Hmac(k, {Text("tide-auth"), Nk(), Nh()});
-                    if (tide::crypto::Equal(tag.data(), in + 1, 16)) {
+                    const auto tag = tide::crypto::Hmac(k, {Text(sub == 0x22 ? "tide-unpair" : "tide-auth"), Nk(), Nh()});
+                    if (tide::crypto::Equal(tag.data(), in + 1, 16) && sub == 0x22) {
+                        EndSession();
+                        slots[in[0]].clear();
+                        st = 0;
+                    } else if (tide::crypto::Equal(tag.data(), in + 1, 16)) {
                         EndSession();
                         const auto mac = tide::crypto::Hmac(k, {Text("tide-mac"), Nk(), Nh()});
                         const auto enc = tide::crypto::Hmac(k, {Text("tide-enc"), Nk(), Nh()});
@@ -676,7 +705,8 @@ Translator Repo(const char* file) {
 // keyboard, and every answer the link, as the hub would pass them (Tick again after each).
 struct Bench {
     Keyboard kb;
-    bool v1 = false;  // a major-1 keyboard instead
+    bool v1 = false;    // a major-1 keyboard instead
+    bool mute = false;  // a keyboard that answers nothing (unplugged)
     Link link;
     std::uint64_t now = 100000;
     Host host;
@@ -687,6 +717,7 @@ struct Bench {
     explicit Bench(std::vector<Translator> group) : link(std::move(group), TestRandom()) {}
 
     std::optional<tide::Bytes> Answer(const tide::Bytes& req) {
+        if (mute) return std::nullopt;
         return v1 ? KeyboardV1(req) : kb.Handle(req, static_cast<std::uint32_t>(now));
     }
     void Deliver(const tide::Bytes& report) {
@@ -752,7 +783,7 @@ void PairedSession() {
     Check(b.Count(0x01) == 1 && b.Count(0x02) == 1, "one hello, one auth");
     Check(b.link.take() == std::set<std::string>({"Convert", "Lang1"}) && b.kb.take() == (4 | 32),
           "takes 変換 and かな, and the keyboard knows it");
-    Check(json::Write(b.link.Published()).find("\"version\":\"2.0\"") != std::string::npos &&
+    Check(json::Write(b.link.Published()).find("\"version\":\"2.1\"") != std::string::npos &&
               json::Write(b.link.Published()).find("\"paired\":true") != std::string::npos &&
               json::Write(b.link.Published()).find("\"paired\",\"take\"") != std::string::npos,
           "published: " + json::Write(b.link.Published()));
@@ -1010,6 +1041,80 @@ void Backoff() {
         Paired(b);
         b.Run(500);
         Check(b.State() == "held" && b.link.translator().id == "ikarosu", "a major-2 keyboard: the major-2 translator");
+    }
+}
+
+// Forget this keyboard (§3): unpair frees the slot, so pairing again takes the same one.
+void Forget() {
+    const tide::Bytes other(32, 9);
+    {
+        Bench b({Repo("ikarosu.json")});
+        b.kb.slots[0] = other;
+        Paired(b, 1);
+        b.Run(500);
+        CheckEq(b.State(), "held", "forget: held before");
+        Check(b.link.Forget(b.now, "ikarosu"), "forget: the keyboard is asked");
+        Check(b.link.HasKey("ikarosu") && b.link.forgetting() && !b.link.TakeForgotten(),
+              "forget: the key stays until the keyboard answers");
+        const size_t from = b.sent.size();
+        b.Run(500);
+        const auto f = b.link.TakeForgotten();
+        Check(f && f->freed && f->translator == "ikarosu" && !b.link.HasKey("ikarosu") && !b.link.forgetting(),
+              "forget: the keyboard freed the slot, the key is dropped (" + b.link.TakeNote() + ")");
+        Check(b.kb.slots[1].empty() && b.kb.slots[0] == other, "forget: slot 1 only is erased");
+        Check(b.Count(0x01, from) == 1 && b.Count(0x22, from) == 1 && b.Count(0x02, from) == 0,
+              "forget: one hello, one unpair, no auth");
+        tide::Bytes unpair;
+        for (size_t i = from; i < b.sent.size(); ++i) {
+            if (b.sent[i][3] == 0x22) unpair = b.sent[i];
+        }
+        Check(unpair.size() == 64 && unpair[4] == 0x11 && unpair[5] == 1, "forget: unpair names the stored slot");
+        CheckEq(b.State(), "unpaired", "forget: unpaired after");
+        b.kb.presence = true;
+        Check(b.link.StartPair(b.now, false), "forget: pairing again starts");
+        b.Run(1000);
+        Check(b.results.size() == 1 && b.results[0].outcome == Link::PairResult::Outcome::kOk && b.results[0].key.slot == 1,
+              "forget: pairing again takes slot 1");
+    }
+    {
+        // A v2.0 keyboard has no unpair one: the key is dropped, the slot kept.
+        Bench b({Repo("ikarosu.json")});
+        b.kb.unpair_one = false;
+        Paired(b, 2);
+        b.Run(500);
+        CheckEq(b.State(), "held", "forget, v2.0: held before");
+        Check(b.link.Forget(b.now, "ikarosu"), "forget, v2.0: the keyboard is asked (hello)");
+        b.Run(500);
+        const auto f = b.link.TakeForgotten();
+        Check(f && !f->freed && !b.link.HasKey("ikarosu") && b.kb.slots[2] == tide::Bytes(32, 0x42) && b.Count(0x22) == 0,
+              "forget, v2.0: key dropped, slot kept, no unpair sent");
+        CheckEq(b.State(), "unpaired", "forget, v2.0: unpaired after");
+    }
+    {
+        // No answer (unplugged): dropped after 5 s.
+        Bench b({Repo("ikarosu.json")});
+        Paired(b, 0);
+        b.mute = true;
+        Check(b.link.Forget(b.now, "ikarosu"), "forget, no answer: the keyboard is asked");
+        b.Run(4000);
+        Check(b.link.HasKey("ikarosu") && !b.link.TakeForgotten(), "forget, no answer: the key is kept for 5 s");
+        b.Run(1200);
+        const auto f = b.link.TakeForgotten();
+        Check(f && !f->freed && !b.link.HasKey("ikarosu") && b.Count(0x22) == 0,
+              "forget, no answer: dropped after 5 s");
+        Check(b.kb.slots[0] == tide::Bytes(32, 0x42), "forget, no answer: the keyboard keeps the slot");
+    }
+    {
+        // Paired again before the keyboard answered: the forget ends, and the new key is kept.
+        Bench b({Repo("ikarosu.json")});
+        Paired(b, 0);
+        b.mute = true;
+        Check(b.link.Forget(b.now, "ikarosu"), "forget, then pair: asked");
+        b.link.SetKey("ikarosu", std::nullopt);
+        Check(b.link.HasKey("ikarosu"), "forget: the hub's no-key doesn't cut it short");
+        Check(b.link.StartPair(b.now, false), "forget, then pair: pairing starts");
+        const auto f = b.link.TakeForgotten();
+        Check(f && !f->freed && !b.link.HasKey("ikarosu") && !b.link.forgetting(), "forget, then pair: the key went");
     }
 }
 
@@ -1357,7 +1462,7 @@ void HubV2() {
 
     // Held, with the session of §4.
     wire.Run(2000, [&] { return has("\"state\":\"held\""); });
-    Check(has("\"state\":\"held\"") && has("\"paired\":true") && has("\"version\":\"2.0\""), "held: " + hub.Status());
+    Check(has("\"state\":\"held\"") && has("\"paired\":true") && has("\"version\":\"2.1\""), "held: " + hub.Status());
     wire.Run(300);
     Check(kb.take() == (4 | 32), "the keyboard takes 変換 and かな");
     kb.Key(0x8A, true, 0x01, Wire::Clock());
@@ -1371,14 +1476,20 @@ void HubV2() {
     Check(has("\"state\":\"held\""), "renewed: still held");
     Check(hub.Keyboards()[0].paired && !hub.Keyboards()[0].busy, "listed as paired");
 
-    // Forget: the key's file goes, and the link lets the lease run out.
+    // Forget: the key's file goes, the keyboard frees the slot (unpair), and the link is unpaired.
     said.clear();
     hub.Forget("ikarosu");
     Check(!fs::exists(keys / "ikarosu.key"), "forgotten: the file is gone");
-    Check(said.size() == 1 && said[0].find("Erase All Pairings") != std::string::npos, "said: " + said[0]);
+    Check(said.empty() && hub.Keyboards()[0].busy, "busy while the keyboard is asked");
+    wire.Run(2000, [&] { return !said.empty(); });
+    Check(said.size() == 1 && said[0].find("the keyboard freed its slot") != std::string::npos,
+          "said: " + (said.empty() ? std::string() : said[0]));
+    Check(kb.slots[0].empty(), "the keyboard's slot 0 is free");
+    wire.Run(300);
     const int handled = kb.handled;
     wire.Run(1500);
-    Check(has("\"state\":\"unpaired\"") && kb.handled == handled, "unpaired, and nothing more is sent");
+    Check(has("\"state\":\"unpaired\"") && kb.handled == handled && !hub.Keyboards()[0].busy,
+          "unpaired, and nothing more is sent");
     Check(changes > 0, "the frontend heard of the changes");
 }
 
@@ -1396,6 +1507,7 @@ int main() {
     OtherPrograms();
     Backoff();
     Pairing();
+    Forget();
     KeyFiles();
     Hub();
     HubV2();

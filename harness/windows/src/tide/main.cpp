@@ -840,11 +840,15 @@ void RunCommand(ipc::Command command, const std::string& id) {
         return;
     }
     if (command == ipc::Command::kForget) {
-        // §3: bada's key only; the keyboard keeps the slot until Erase all pairings.
+        // §3: bada's key goes; a connected keyboard that can frees its slot first (unpair), and the
+        // link drops the key when that ends. Otherwise the keyboard keeps the slot until Erase all
+        // pairings.
         ForgetKey(id);
         g_keys.erase(id);
-        for (auto& d : g_devices) d->link->SetPairing(id, std::nullopt);
-        Note("%s: the key is forgotten", id.c_str());
+        const std::uint64_t now = GetTickCount64();
+        bool freeing = false;
+        for (auto& d : g_devices) freeing = d->link->Forget(id, now) || freeing;
+        Note("%s: the key is forgotten%s", id.c_str(), freeing ? "; freeing its slot on the keyboard" : "");
         PublishStatus();
         return;
     }

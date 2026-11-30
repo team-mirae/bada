@@ -290,13 +290,13 @@ class Keyboard {
 public:
     static constexpr std::uint32_t kLease = 3000, kBlock = 10000;
     static constexpr int kSlots = 4;
-    static constexpr std::uint8_t kFeatures = 0x31;  // keys, take, paired
 
+    bool unpair_one = true;  // v2.1's unpair (features 0x71: keys, take, paired, unpair); false: v2.0 (0x31)
     std::array<std::optional<std::array<std::uint8_t, 32>>, kSlots> slots;
     bool presence = false;  // the user holds A S D F
     bool held = false;
     std::uint8_t take = 0;
-    int auths = 0, pairs = 0;
+    int auths = 0, pairs = 0, unpairs = 0;
 
     // The keyboard's reply to a request on the vendor channel; nothing for one that isn't tide's.
     std::optional<Data> Handle(const Data& req, std::uint32_t now) {
@@ -328,8 +328,8 @@ public:
             }
         } else if (sub == 0x01 && len == 18) {
             out[0] = 2;
-            out[1] = 0;
-            out[2] = kFeatures;
+            out[1] = unpair_one ? 1 : 0;
+            out[2] = unpair_one ? 0x71 : 0x31;
             Put16(out + 3, kLease);
             n = 5;
             if (in[0] != 2) {
@@ -346,8 +346,9 @@ public:
                 n = 25;
                 st = 0;
             }
-        } else if (sub == 0x02 && len == 17) {
-            ++auths;
+        } else if ((sub == 0x02 || (sub == 0x22 && unpair_one)) && len == 17) {
+            // auth, unpair one: the same proof, another label
+            ++(sub == 0x22 ? unpairs : auths);
             if (Blocked(now)) {
                 st = 4;
             } else if (!challenge_) {
@@ -357,8 +358,12 @@ public:
                 st = 6;
                 if (in[0] < kSlots && slots[in[0]]) {
                     const auto& k = *slots[in[0]];
-                    const crypto::Digest tag = Mac(k, "tide-auth");
-                    if (crypto::Equal(tag.data(), in + 1, 16)) {
+                    const crypto::Digest tag = Mac(k, sub == 0x22 ? "tide-unpair" : "tide-auth");
+                    if (crypto::Equal(tag.data(), in + 1, 16) && sub == 0x22) {
+                        EndSession();
+                        slots[in[0]].reset();
+                        st = 0;
+                    } else if (crypto::Equal(tag.data(), in + 1, 16)) {
                         EndSession();
                         kmac_ = Mac(k, "tide-mac");
                         kenc_ = Mac(k, "tide-enc");
@@ -596,7 +601,17 @@ void V2Translators() {
           }(),
           "the v2 hello, with Nh");
     Check(v2.Hello().empty(), "no v2 hello without Nh");
-    Check(v2.Sends().size() == 5, "five send templates in major 2");
+    Check(v2.Sends().size() == 6 && v2.unpair_send, "six send templates in major 2, unpair's too");
+    Check(v2.Unpair(2, Data(16, 0xEE)) == [] {
+              Data b = {0xAA, 0xAA, 0xF1, 0x22, 0x11, 2};
+              b.resize(22, 0xEE);
+              b.resize(64, 0);
+              return b;
+          }(),
+          "unpair: the slot and the tag");
+    Check(v2.Read(Hex("5555F1002200")).kind == Incoming::Kind::kUnpair &&
+              v2.Read(Hex("5555F1002100")).kind == Incoming::Kind::kUnpairAll,
+          "an unpair reply isn't unpair_all's");
 
     const std::string text = ReadFile(std::string(BADA_ROOT) + "/tide/ikarosu.json");
     std::string why;
@@ -605,6 +620,7 @@ void V2Translators() {
     for (const auto& [from, name] : std::vector<std::pair<std::string, std::string>>{
              {"AA AA F1 20 20 {key:32}", "pair"},
              {"AA AA F1 21 00", "unpair_all"},
+             {"AA AA F1 22 11 {slot} {tag:16}", "unpair"},
              {"AA AA F1 02 11 {slot} {tag:16}", "auth"}}) {
         std::string bad = text;
         bad.replace(bad.find(from), 8, "AA AA E3");
@@ -626,6 +642,22 @@ void V2Translators() {
     bad.replace(bad.find("\"auth-failed\": 6"), 16, "\"other\": 6");
     Check(!Translator::Parse(bad, &why, &denied).has_value() && why == "values.status.auth-failed is missing",
           "major 2 needs its statuses");
+    bad = text;
+    bad.replace(bad.find("22 11 {slot} {tag:16}"), 21, "22 11 {slot} {tag:12}");
+    Check(!Translator::Parse(bad, &why, &denied).has_value() && why == "unpair.send needs {tag} of 16 bytes",
+          "unpair's fields: " + why);
+    // unpair is optional on major 2, and major 2's only.
+    bad = text;
+    const size_t cut = bad.find("  \"unpair\": {");
+    bad.erase(cut, bad.find("\"hello\"") - cut);
+    const auto without = Translator::Parse(bad, &why, &denied);
+    Check(without && !without->unpair_send && without->Sends().size() == 5 && without->Unpair(0, Data(16, 0)).empty(),
+          "a translator without unpair: " + why);
+    bad = ReadFile(std::string(BADA_ROOT) + "/tide/ikarosu-v1.json");
+    bad.insert(bad.rfind('}'),
+               ", \"unpair\": {\"send\": \"AA AA F1 22 11 {slot} {tag:16}\", \"reply\": \"55 55 F1 {status} 22 {len}\"}");
+    Check(!Translator::Parse(bad, &why, &denied).has_value() && why == "unpair is only for tide major 2",
+          "unpair on major 1 is refused: " + why);
     bad = text;
     bad.replace(bad.find("paired-hmac"), 11, "paired-hmax");
     Check(!Translator::Parse(bad, &why, &denied).has_value(), "an unknown scheme is refused");
@@ -676,9 +708,9 @@ void V2Session() {
     std::vector<int> sent;
     Check(link.phase() == Link::Phase::kHeld && kb.held && kb.take == (2 | 4), "held, taking 無変換 and 変換");
     const std::string published = json::Write(link.Published());
-    Check(published.find("\"state\":\"held\"") != std::string::npos && published.find("\"version\":\"2.0\"") != std::string::npos &&
+    Check(published.find("\"state\":\"held\"") != std::string::npos && published.find("\"version\":\"2.1\"") != std::string::npos &&
               published.find("\"paired\":true") != std::string::npos &&
-              published.find("\"features\":[\"keys\",\"paired\",\"take\"]") != std::string::npos,
+              published.find("\"features\":[\"keys\",\"paired\",\"take\",\"unpair\"]") != std::string::npos,
           "published held: " + published);
     Check(bench.Run(now + 250).empty(), "no renewal within a third of the lease");
     Check(bench.Run(now + 1000) == std::vector<int>{0x03}, "a renewal after a second");
@@ -867,6 +899,85 @@ void V2Pairing() {
     Check(!v1.Pair("ikarosu-v1", 0), "major 1 doesn't pair");
 }
 
+// Forget this keyboard (§3): unpair frees the slot, so pairing again takes the same one.
+void V2Forget() {
+    std::array<std::uint8_t, 32> k{}, other{};
+    k.fill(0x42);
+    other.fill(9);
+    {
+        Keyboard kb;
+        Link link({FromFile("/tide/ikarosu.json")}, Counting());
+        Bench bench{link, kb, {}, {}, {}};
+        kb.slots[0] = other;
+        kb.slots[1] = k;
+        link.SetPairing("ikarosu", Pairing{1, k});
+        bench.Hold(0, 500);
+        Check(link.phase() == Link::Phase::kHeld, "forget: held before");
+        Check(link.Forget("ikarosu", 1000), "forget: the keyboard is asked");
+        Check(link.Paired("ikarosu") && link.Forgetting() && link.Busy(), "forget: the key stays until the keyboard answers");
+        const std::vector<int> sent = bench.Run(1000);
+        Check(sent == std::vector<int>({0x01, 0x22}), "forget: hello, then unpair");
+        Check(!link.Paired("ikarosu") && !link.Forgetting() && kb.unpairs == 1 && !kb.slots[1] && kb.slots[0] == other,
+              "forget: slot 1 only is freed, the key dropped (" + link.TakeNote() + ")");
+        Check(link.TakeKeyChanges().empty(), "forget: the helper deleted the key already");
+        Check(bench.Run(1250).empty() && link.phase() == Link::Phase::kUnpaired, "forget: unpaired after");
+        kb.presence = true;
+        Check(link.Pair("ikarosu", 2000), "forget: pairing again starts");
+        bench.Run(2000);
+        const auto outcome = link.TakeOutcome();
+        Check(outcome && outcome->kind == Link::Outcome::Kind::kPaired && outcome->slot == 1,
+              "forget: pairing again takes slot 1");
+    }
+    {
+        // A v2.0 keyboard has no unpair one: the key is dropped, the slot kept.
+        Keyboard kb;
+        kb.unpair_one = false;
+        Link link({FromFile("/tide/ikarosu.json")}, Counting());
+        Bench bench{link, kb, {}, {}, {}};
+        kb.slots[2] = k;
+        link.SetPairing("ikarosu", Pairing{2, k});
+        bench.Hold(0, 500);
+        Check(link.phase() == Link::Phase::kHeld, "forget, v2.0: held before");
+        Check(link.Forget("ikarosu", 1000), "forget, v2.0: the keyboard is asked (hello)");
+        Check(bench.Run(1000) == std::vector<int>{0x01}, "forget, v2.0: hello only");
+        Check(!link.Paired("ikarosu") && kb.slots[2] == k && kb.unpairs == 0, "forget, v2.0: key dropped, slot kept, no unpair");
+    }
+    {
+        // No answer (unplugged): dropped after 5 s.
+        Keyboard kb;
+        Link link({FromFile("/tide/ikarosu.json")}, Counting());
+        link.SetPairing("ikarosu", Pairing{0, k});
+        Check(link.Forget("ikarosu", 0), "forget, no answer: the keyboard is asked");
+        int unpairs = 0;
+        for (std::uint64_t t = 0; t <= 4750; t += 250) {
+            if (const auto r = link.Tick(t, nullptr, {})) unpairs += (*r)[3] == 0x22;
+        }
+        Check(link.Paired("ikarosu"), "forget, no answer: the key is kept for 5 s");
+        for (std::uint64_t t = 5000; t <= 6000; t += 250) {
+            if (const auto r = link.Tick(t, nullptr, {})) unpairs += (*r)[3] == 0x22;
+        }
+        Check(!link.Paired("ikarosu") && !link.Forgetting() && unpairs == 0, "forget, no answer: dropped after 5 s");
+    }
+    {
+        // The helper's no-key doesn't cut it short; pairing before the answer drops the key at once.
+        Keyboard kb;
+        Link link({FromFile("/tide/ikarosu.json")}, Counting());
+        link.SetPairing("ikarosu", Pairing{0, k});
+        Check(link.Forget("ikarosu", 0), "forget, then pair: asked");
+        link.SetPairing("ikarosu", std::nullopt);
+        Check(link.Paired("ikarosu") && link.Forgetting(), "forget: the helper's no-key waits for the end");
+        Check(link.Pair("ikarosu", 100) && !link.Paired("ikarosu") && !link.Forgetting(), "forget, then pair: the key went");
+        // A translator without unpair: the key goes at once.
+        std::string text = ReadFile(std::string(BADA_ROOT) + "/tide/ikarosu.json"), why;
+        bool denied = false;
+        const size_t cut = text.find("  \"unpair\": {");
+        text.erase(cut, text.find("\"hello\"") - cut);
+        Link old({*Translator::Parse(text, &why, &denied)}, Counting());
+        old.SetPairing("ikarosu", Pairing{0, k});
+        Check(!old.Forget("ikarosu", 0) && !old.Paired("ikarosu"), "forget, no unpair in the translator: dropped at once");
+    }
+}
+
 void V2Group() {
     const Translator v2 = FromFile("/tide/ikarosu.json");
     const Translator v1 = FromFile("/tide/ikarosu-v1.json");
@@ -954,6 +1065,7 @@ int main() {
     V2Translators();
     V2Session();
     V2Pairing();
+    V2Forget();
     V2Group();
     Commands();
     return test::Finish("bada_tide_tests");

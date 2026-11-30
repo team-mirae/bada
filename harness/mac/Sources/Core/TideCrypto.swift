@@ -65,6 +65,11 @@ enum TideCrypto {
         Array(hmac(key, Array("tide-auth".utf8), nk, nh).prefix(16))
     }
 
+    /// `unpair`'s tag (§3): erases the slot of the key that made it.
+    static func unpairTag(key: [UInt8], nk: [UInt8], nh: [UInt8]) -> [UInt8] {
+        Array(hmac(key, Array("tide-unpair".utf8), nk, nh).prefix(16))
+    }
+
     /// The session's keys: Kmac and Kenc.
     static func sessionKeys(key: [UInt8], nk: [UInt8], nh: [UInt8]) -> (kmac: [UInt8], kenc: [UInt8]) {
         (hmac(key, Array("tide-mac".utf8), nk, nh), hmac(key, Array("tide-enc".utf8), nk, nh))

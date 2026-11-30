@@ -141,6 +141,22 @@
         }
       }
     },
+    "unpair": {
+      "type": "object",
+      "required": [
+        "send",
+        "reply"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "send": {
+          "$ref": "#/$defs/template"
+        },
+        "reply": {
+          "$ref": "#/$defs/template"
+        }
+      }
+    },
     "hello": {
       "type": "object",
       "required": [
@@ -281,6 +297,9 @@
               "$ref": "#/$defs/bit"
             },
             "paired": {
+              "$ref": "#/$defs/bit"
+            },
+            "unpair": {
               "$ref": "#/$defs/bit"
             }
           }
@@ -504,6 +523,11 @@
             {
               "required": [
                 "unpair_all"
+              ]
+            },
+            {
+              "required": [
+                "unpair"
               ]
             },
             {

@@ -258,7 +258,8 @@ are spoken: 1, the open lease, and 2, paired sessions.
 - **The key** is a file, `$XDG_STATE_HOME/bada/tide-keys/<translator id>.key`
   (`~/.local/state/bada/tide-keys/`): the slot byte and K, 33 bytes, in a folder of mode 0700, the
   file 0600, written to a temporary file and renamed. Any program of the same user can read it. K
-  comes from getrandom(2). Forget deletes the file; the keyboard keeps its slot.
+  comes from getrandom(2). Forget deletes the file, and frees the key's slot on a connected keyboard
+  that can (`unpair`: hello, then unpair, within 5 s); otherwise the keyboard keeps its slot.
 - **The lease.** Major 1: `hello` after every connect, then `state`. Major 2: `hello` with a fresh
   challenge, `auth`, then `state` with its counter and tag; the link is held, and takes anything,
   only once a `state` reply decrypted to what was sent. Only replies to a request of this harness's

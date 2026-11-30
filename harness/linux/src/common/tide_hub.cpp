@@ -416,6 +416,7 @@ void TideHub::Tick() {
         const std::string note = link.TakeNote();
         if (!note.empty()) Log(link.translator().id + ": " + note);
         if (const auto result = link.TakePairResult()) Finished(*d, *result);
+        if (const auto forgotten = link.TakeForgotten()) Forgotten(*forgotten);
     }
     PublishStatus();
 }
@@ -435,6 +436,7 @@ void TideHub::ReadFrom(Device& d) {
         const std::string note = d.link->TakeNote();
         if (!note.empty()) Log(d.link->translator().id + ": " + note);
         if (const auto result = d.link->TakePairResult()) Finished(d, *result);
+        if (const auto forgotten = d.link->TakeForgotten()) Forgotten(*forgotten);
         if (key && options_.key) options_.key(*key);
     }
 }
@@ -534,7 +536,7 @@ std::vector<TideHub::Keyboard> TideHub::Keyboards() const {
             const tide::Translator* p = d->link->Pairable();
             if (!p || p->id != t.id) continue;
             k.connected = true;
-            k.busy = k.busy || d->link->pairing();
+            k.busy = k.busy || d->link->pairing() || d->link->forgetting();
         }
         out.push_back(std::move(k));
     }
@@ -629,9 +631,22 @@ void TideHub::Forget(const std::string& translator) {
         return;
     }
     stored_.erase(translator);
-    for (auto& d : devices_) d->link->SetKey(translator, std::nullopt);
-    Say("bada forgot its key for " + name + ". The keyboard keeps the slot until Erase All Pairings.", true);
+    // §3: a keyboard that can frees bada's slot first (unpair); the link drops the key after.
+    bool freeing = false;
+    const std::uint64_t now = Now();
+    for (auto& d : devices_) freeing = d->link->Forget(now, translator) || freeing;
+    // Where the keyboard is asked, what it did is said when the link is done (Forgotten).
+    if (!freeing) {
+        Say("bada forgot its key for " + name + ". The keyboard keeps the slot until Erase All Pairings.", true);
+    }
     Tick();
+}
+
+void TideHub::Forgotten(const tide::Link::Forgotten& f) {
+    const std::string name = KeyboardName(f.translator);
+    if (f.freed) Say("bada forgot its key for " + name + ", and the keyboard freed its slot.", true);
+    else Say("bada forgot its key for " + name + ". The keyboard keeps the slot until Erase All Pairings.", true);
+    PublishStatus();
 }
 
 }  // namespace bada
