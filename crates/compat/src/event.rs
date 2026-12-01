@@ -44,16 +44,16 @@ pub enum FieldEvent {
     State,
 }
 
-/// What a `settings`, `layout` or `dictionary` event asks.
+/// What a `settings`, `layout`, `dictionary` or `learned` event asks.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     /// Nothing to change: re-read what is in effect, and the problems of the last change.
     Read,
-    /// Replace with this (`settings` with `set`; `layout` or `dictionary` with a `value`).
+    /// Replace with this (`settings` with `set`; `layout`, `dictionary` or `learned` with a `value`).
     Set(Value),
     /// `settings` with `patch`: a JSON merge patch (RFC 7396).
     Patch(Value),
-    /// `layout` with an `id` and `value: null`, or `dictionary` with `value: null`.
+    /// `layout` with an `id` and `value: null`, or `dictionary` or `learned` with `value: null`.
     Remove(Option<String>),
 }
 
@@ -63,6 +63,7 @@ pub enum SessionEvent {
     Settings { change: Change, dry: bool },
     Layout { change: Change, dry: bool },
     Dictionary { change: Change },
+    Learned { change: Change },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,13 +87,14 @@ impl Event {
             Event::Session(SessionEvent::Settings { .. }) => "settings",
             Event::Session(SessionEvent::Layout { .. }) => "layout",
             Event::Session(SessionEvent::Dictionary { .. }) => "dictionary",
+            Event::Session(SessionEvent::Learned { .. }) => "learned",
         }
     }
 }
 
 /// The event types the standard has, in its order.
-pub const TYPES: [&str; 11] =
-    ["key", "action", "select", "pick", "text", "flush", "reset", "state", "settings", "layout", "dictionary"];
+pub const TYPES: [&str; 12] =
+    ["key", "action", "select", "pick", "text", "flush", "reset", "state", "settings", "layout", "dictionary", "learned"];
 /// The ones every engine takes.
 pub const REQUIRED: [&str; 5] = ["key", "select", "flush", "reset", "state"];
 
@@ -218,6 +220,15 @@ pub fn parse(text: Option<&str>) -> Result<Event, Error> {
             };
             Ok(Event::Session(SessionEvent::Dictionary { change }))
         }
+        "learned" => {
+            let change = match value.get("value") {
+                None => Change::Read,
+                Some(Value::Null) => Change::Remove(None),
+                Some(v @ Value::Object(_)) => Change::Set(v.clone()),
+                Some(_) => return Err(Error::at(code::BAD_EVENT, "value", "value is a bada-learned/1 object, or null")),
+            };
+            Ok(Event::Session(SessionEvent::Learned { change }))
+        }
         other => Err(Error::new(code::UNKNOWN_EVENT, format!("no event type named {other}"))),
     }
 }
@@ -268,6 +279,7 @@ mod tests {
         assert_eq!(kind(r#"{"type":"layout","value":{"id":"x"}}"#), Ok("layout"));
         assert_eq!(kind(r#"{"type":"layout","id":"en-x","value":null}"#), Ok("layout"));
         assert_eq!(kind(r#"{"type":"dictionary","value":null}"#), Ok("dictionary"));
+        assert_eq!(kind(r#"{"type":"learned","value":null}"#), Ok("learned"));
     }
 
     #[test]

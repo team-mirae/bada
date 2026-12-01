@@ -304,6 +304,30 @@
       "required": [
         "type"
       ]
+    },
+    {
+      "title": "learned",
+      "description": "A session event: sets what the session has learned from the user's choices (value), forgets it (null), or with no value re-reads it (§8.4).",
+      "properties": {
+        "type": {
+          "const": "learned"
+        },
+        "value": {
+          "description": "A bada-learned/1 object, or null.",
+          "oneOf": [
+            {
+              "description": "bada-learned/1: learned.schema.json.",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ]
     }
   ]
 }

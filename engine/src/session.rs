@@ -1,9 +1,9 @@
 //! The session (the standard, §3.1): what every text field of a process shares. The settings (§8),
-//! the custom layouts (§7.6) and the user dictionary (§11), with what was wrong the last time each
-//! was changed.
+//! the custom layouts (§7.6), the user dictionary (§11) and what was learned from the user's choices
+//! (§8.4), with what was wrong the last time each was changed.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use bada_compat::{Change, Harness, Mode, Problem, SessionReply, merge_patch};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::data::{Data, UserDictionary};
 use crate::layout::{Layout, stock};
+use crate::learn::Learned;
 
 /// How many henkan profiles bada takes.
 pub const PROFILES: usize = 64;
@@ -74,6 +75,9 @@ pub struct Profile {
 pub struct Henkan {
     pub defaults: Shared,
     pub profiles: Vec<Profile>,
+    /// Learn the layouts' weights from the user's choices (§8.4).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub learn: bool,
 }
 
 /// The `engine` part of the settings file (`bada-settings/2`).
@@ -89,13 +93,15 @@ impl Settings {
         self.henkan.profiles.iter().find(|p| p.id == id)
     }
 
-    /// A layout's weight in a profile: the profile's, else the defaults', else 1.
-    pub fn weight(&self, profile: &Profile, layout: &str) -> f64 {
+    /// A layout's weight in a profile as the user set it: the profile's, else the defaults'.
+    pub fn user_weight(&self, profile: &Profile, layout: &str) -> Option<f64> {
         let of = |w: &Option<BTreeMap<String, f64>>| w.as_ref().and_then(|w| w.get(layout)).copied();
-        of(&profile.weights)
-            .or_else(|| of(&self.henkan.defaults.weights))
-            .filter(|w| w.is_finite())
-            .map_or(1.0, |w| w.clamp(0.0, 10.0))
+        of(&profile.weights).or_else(|| of(&self.henkan.defaults.weights)).filter(|w| w.is_finite()).map(|w| w.clamp(0.0, 10.0))
+    }
+
+    /// A layout's weight in a profile: the user's, else 1.
+    pub fn weight(&self, profile: &Profile, layout: &str) -> f64 {
+        self.user_weight(profile, layout).unwrap_or(1.0)
     }
 
     /// A layout's option in a profile: the profile's, else the defaults'. None: the layout's own default.
@@ -268,6 +274,8 @@ pub struct Session {
     /// The data the harness loaded, if any.
     pub data: Arc<Data>,
     state: RwLock<State>,
+    /// What was learned from the user's choices, and what was wrong with the last one given.
+    learned: Mutex<(Learned, Vec<Problem>)>,
 }
 
 fn all_layouts(custom: &BTreeMap<String, Arc<Layout>>) -> BTreeMap<String, Arc<Layout>> {
@@ -299,7 +307,59 @@ impl Session {
                 layout_problems: Vec::new(),
                 dictionary_problems: Vec::new(),
             }),
+            learned: Mutex::default(),
         }
+    }
+
+    fn learner(&self) -> std::sync::MutexGuard<'_, (Learned, Vec<Problem>)> {
+        self.learned.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A layout's weight in a profile (§8.1, §8.4): the user's; else, with learning on, the learned
+    /// one; else 1.
+    pub fn weight(&self, settings: &Settings, profile: &Profile, layout: &str) -> f64 {
+        match settings.user_weight(profile, layout) {
+            Some(w) => w,
+            None if settings.henkan.learn => self.learner().0.weight(&profile.id, layout),
+            None => 1.0,
+        }
+    }
+
+    /// A choice (§8.4) between the rows of `shown`'s layouts; the counts after it, to store.
+    pub fn choice(&self, profile: &str, shown: &[String], chosen: &str) -> Value {
+        let mut l = self.learner();
+        l.0.choice(profile, shown, chosen);
+        l.0.to_value()
+    }
+
+    /// Backspace right after a choice of the top row; the counts after it, to store.
+    pub fn regret(&self, profile: &str, layout: &str) -> Value {
+        let mut l = self.learner();
+        l.0.regret(profile, layout);
+        l.0.to_value()
+    }
+
+    /// A `learned` event (§8.4).
+    pub fn learned(&self, change: Change) -> SessionReply {
+        let mut l = self.learner();
+        let problems = match change {
+            Change::Read => {
+                return SessionReply { learned: Some(l.0.to_value()), problems: l.1.clone(), ..SessionReply::default() };
+            }
+            Change::Remove(_) => {
+                l.0 = Learned::default();
+                Vec::new()
+            }
+            Change::Set(value) | Change::Patch(value) => match Learned::parse(&value) {
+                Ok(learned) => {
+                    l.0 = learned;
+                    Vec::new()
+                }
+                Err(problems) => problems,
+            },
+        };
+        l.1 = problems.clone();
+        SessionReply { learned: Some(l.0.to_value()), ..SessionReply::default() }.with_problems(problems)
     }
 
     pub fn view(&self) -> Arc<Snapshot> {

@@ -234,6 +234,18 @@
         "rtl"
       ]
     },
+    "learned": {
+      "description": "Only in a reply to an event that made the engine learn (§8.4), and in the reply to a learned event: everything the session has learned now. null: nothing new.",
+      "oneOf": [
+        {
+              "description": "bada-learned/1: learned.schema.json.",
+              "type": "object"
+            },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "settings": {
       "description": "In the reply to a settings event: the engine part in effect.",
       "type": "object"

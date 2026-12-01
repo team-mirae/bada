@@ -13,6 +13,7 @@ pub mod field;
 pub mod hangul;
 pub mod kanji;
 pub mod keymodel;
+pub mod learn;
 pub mod layout;
 pub mod read;
 pub mod romaji;
@@ -90,6 +91,10 @@ impl bada_compat::Engine for Bada {
 
     fn dictionary(session: &Session, change: Change) -> SessionReply {
         session.dictionary(change)
+    }
+
+    fn learned(session: &Session, change: Change) -> SessionReply {
+        session.learned(change)
     }
 
     fn new(session: Arc<Session>) -> Self {

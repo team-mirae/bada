@@ -305,5 +305,30 @@
       "positive": 2,
       "negative": 1
     }
+  },
+  {
+    "ok": true,
+    "learned": {
+      "format": "bada-learned/1",
+      "profiles": {
+        "work": {
+          "choices": 12.5,
+          "layouts": {
+            "ko-2-set": {
+              "top": 9,
+              "passed": 1,
+              "below": 3,
+              "chosen": 2
+            },
+            "en-qwerty": {
+              "top": 3,
+              "passed": 2,
+              "below": 9,
+              "chosen": 1
+            }
+          }
+        }
+      }
+    }
   }
 ]

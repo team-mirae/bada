@@ -87,6 +87,10 @@
               },
               "additionalProperties": false
             },
+            "learn": {
+              "description": "Learn the layouts' weights from the user's choices (the standard, §8.4). Default false.",
+              "type": "boolean"
+            },
             "profiles": {
               "description": "The henkan profiles, in display order. None is allowed.",
               "type": "array",
