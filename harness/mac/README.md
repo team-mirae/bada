@@ -27,7 +27,7 @@ checks it.
 |---|---|
 | `Tests/KeyTableCases` | Every case and every sequence of [docs/cases/key-table.json](../../docs/cases/key-table.json) on `KeyTable` and `KeySequencer`, and that the three presets are the cases' own tables |
 | `Tests/Transcript` | [tools/conformance](../../tools/conformance)'s `bada.jsonl` and `any-engine.jsonl`, through the engine wrapper and the reply applier, on a text field in memory: the reply against `expect`, and the field against §6.3 |
-| `Tests/Unit` | The rest of the pure code: the description and the refusal of another `abi.major`, replies, applying one (panic, `ask`), `types`, the settings folder on a real session, the state, the onboarding's file, the folder watcher |
+| `Tests/Unit` | The rest of the pure code: the description and the refusal of another `abi.major`, replies, applying one (panic, `ask`), `types`, the settings folder on a real session (learned.json too), the state, the onboarding's file, the folder watcher |
 
 `Bada --check` (what `make check` runs) starts no input method: it prints the engine linked in, the
 settings folder as it would be read (`BADA_HOME` moves the folder) and the state as it would be
@@ -116,7 +116,14 @@ folder and reloads; a file that can't be used changes nothing, and what was wron
 | `settings.json` | `bada-settings/2`. `engine` goes to the engine; `keys` is the key table; `harness["com.teammirae.bada.mac"]` is this harness's own |
 | `layouts/*.json` | Your layouts, each fed to the engine by itself |
 | `dictionary.json` | The user dictionary |
+| `learned.json` | Written by bada: what it learned from your choices (`bada-learned/1`, §8.4), with `engine.henkan.learn` on |
 | `state.json` | Written by bada: the published state (`bada-compatible-state/2`, §6.7). Also posted as the distributed notification `com.teammirae.inputmethod.Bada.state`, with the JSON as its object |
+
+With `engine.henkan.learn` on, a reply that learned has all the counts, and bada writes them to
+`learned.json` (a temporary file, then a rename), at most once a second and on quit. Not in a
+password field. It gives the file to the session at its start, and again when another program
+changes or deletes it; its own write is not sent back. The input menu's "Forget What bada Learned"
+deletes the file, and the session forgets.
 
 This harness's own settings:
 

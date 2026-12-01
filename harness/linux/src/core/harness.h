@@ -107,6 +107,8 @@ private:
     // After a reload: a profile that is gone can't stay selected.
     void Validate();
     void Onboard();
+    // A reply to a text field's event that learned (§8.4): its counts go to learned.json.
+    void Learned(const Reply& reply);
     const Profile* Find(const std::string& id) const;
 
     Options options_;

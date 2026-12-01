@@ -398,6 +398,64 @@ remove("dictionary.json")
 store.reload()
 check(store.dictionary == ["positive": 0, "negative": 0] && !store.problems.contains { $0.file == "dictionary.json" }, "no file: no user dictionary")
 
+// learned.json (§8.4): given to the session, written from a reply that learned, never sent back.
+/// What the session has learned, by profile: `{layout: top}`.
+func learnedInEffect() -> [String: [String: Double]] {
+    let profiles = (session.send(["type": "learned"]).json["learned"] as? [String: Any])?["profiles"] as? [String: Any] ?? [:]
+    return profiles.mapValues { profile in
+        ((profile as? [String: Any])?["layouts"] as? [String: Any] ?? [:]).mapValues { ($0 as? [String: Any])?["top"] as? Double ?? -1 }
+    }
+}
+func learnedFile(top: Int) -> String {
+    #"{"format": "bada-learned/1", "profiles": {"work": {"choices": 4, "layouts": {"ko-2-set": {"top": \#(top), "passed": 1, "below": 0, "chosen": 0}}}}}"#
+}
+check(learnedInEffect().isEmpty, "no learned.json: nothing learned")
+put("learned.json", learnedFile(top: 4))
+store.reload()
+check(learnedInEffect() == ["work": ["ko-2-set": 4]] && !store.problems.contains { $0.file == "learned.json" }, "learned.json is given to the session (\(learnedInEffect()))")
+put("learned.json", #"{"format": "bada-learned/9", "profiles": {}}"#)
+store.reload()
+check(store.problems.contains { $0.file == "learned.json" && $0.isError } && learnedInEffect() == ["work": ["ko-2-set": 4]], "a learned.json of another format changes nothing (\(store.problems.map { "\($0.file) \($0.code)" }))")
+put("learned.json", "{nope")
+store.reload()
+check(store.problems.contains { $0.file == "learned.json" && $0.code == "bad-json" }, "a learned.json that isn't JSON is a problem")
+put("learned.json", learnedFile(top: 4))
+store.reload()
+check(!store.problems.contains { $0.file == "learned.json" }, "…and a good one again clears it")
+
+// A reply that learned: its counts are written, atomically, and the watcher's news of the write isn't sent back.
+let learnedReply = Reply(text: #"{"ok": true, "commit": "가", "learned": "# + learnedFile(top: 6) + "}")
+check(!store.take(learned: Reply(text: #"{"ok": true, "commit": "가"}"#)), "a reply that learned nothing leaves nothing to write")
+check(store.take(learned: learnedReply) && store.unwrittenLearned != nil, "a reply that learned is kept to be written")
+try store.writeLearned()
+let written = JSON.object(FileManager.default.contents(atPath: store.learnedURL.path) ?? Data()) ?? [:]
+check(written["format"] as? String == "bada-learned/1" && store.unwrittenLearned == nil, "…and written to learned.json")
+check(!((try? FileManager.default.contentsOfDirectory(atPath: temporary.path)) ?? []).contains { $0.hasSuffix(".tmp") }, "…with no temporary file left")
+// The session moves on; the file it wrote comes back through the watcher, and is not given again.
+_ = session.send(["type": "learned", "value": JSON.object(Data(learnedFile(top: 7).utf8))!])
+store.reload()
+check(learnedInEffect() == ["work": ["ko-2-set": 7]], "the file this process wrote isn't sent back to the session (\(learnedInEffect()))")
+// Writing the same counts again writes nothing.
+let before = (try? FileManager.default.attributesOfItem(atPath: store.learnedURL.path))?[.modificationDate] as? Date
+Thread.sleep(forTimeInterval: 0.02)
+store.take(learned: learnedReply)
+try store.writeLearned()
+check(before != nil && before == (try? FileManager.default.attributesOfItem(atPath: store.learnedURL.path))?[.modificationDate] as? Date, "the same counts are not written twice")
+// Another program's file wins over counts not yet written.
+store.take(learned: Reply(text: #"{"ok": true, "learned": "# + learnedFile(top: 8) + "}"))
+put("learned.json", learnedFile(top: 9))
+store.reload()
+check(learnedInEffect() == ["work": ["ko-2-set": 9]] && store.unwrittenLearned == nil, "another program's learned.json is taken, and drops what wasn't written")
+// Deleting it forgets.
+remove("learned.json")
+store.reload()
+check(learnedInEffect().isEmpty && !store.problems.contains { $0.file == "learned.json" }, "learned.json deleted: the session forgets")
+put("learned.json", learnedFile(top: 3))
+store.reload()
+store.take(learned: learnedReply)
+store.forgetLearned()
+check(!FileManager.default.fileExists(atPath: store.learnedURL.path) && learnedInEffect().isEmpty && store.unwrittenLearned == nil, "forgetting deletes the file and what wasn't written")
+
 // No settings file again: a new install.
 remove("settings.json")
 check(store.reload() && store.profiles.isEmpty && store.muhenkanLayout == nil && store.problems.isEmpty, "the settings file gone: a new install again")

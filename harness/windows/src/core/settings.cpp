@@ -1,5 +1,11 @@
 #include "settings.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -13,6 +19,7 @@ namespace {
 
 constexpr const char* kSettingsFile = "settings.json";
 constexpr const char* kDictionaryFile = "dictionary.json";
+constexpr const char* kLearnedFile = "learned.json";
 constexpr const char* kLayoutsDir = "layouts";
 constexpr const char* kSettingsFormat = "bada-settings/2";
 
@@ -150,16 +157,19 @@ std::vector<Problem> SettingsFolder::problems() const {
     std::vector<Problem> all = settings_problems_;
     for (const auto& [name, file] : layouts_) all.insert(all.end(), file.problems.begin(), file.problems.end());
     all.insert(all.end(), dictionary_problems_.begin(), dictionary_problems_.end());
+    all.insert(all.end(), learned_problems_.begin(), learned_problems_.end());
     return all;
 }
 
 bool SettingsFolder::Reload(EngineSession& session) {
-    // Custom layouts first: the settings may name them. Then the settings, then the dictionary.
+    // Custom layouts first: the settings may name them. Then the settings, then the dictionary,
+    // then what was learned (§3.3's order).
     const bool layouts = ReloadLayouts(session);
     const bool settings = ReloadSettings(session, layouts);
     const bool dictionary = ReloadDictionary(session);
+    const bool learned = ReloadLearned(session);
     read_ = true;
-    return layouts || settings || dictionary;
+    return layouts || settings || dictionary || learned;
 }
 
 bool SettingsFolder::ReloadLayouts(EngineSession& session) {
@@ -427,6 +437,94 @@ bool SettingsFolder::ReloadDictionary(EngineSession& session) {
     const json::Value reply = Send(session, e);
     TakeProblems(reply, kDictionaryFile, "", &dictionary_problems_);
     if (reply.GetBool("ok", false)) dictionary_loaded_ = true;
+    return true;
+}
+
+std::string LearnedText(const json::Value& learned) { return json::Write(learned) + "\n"; }
+
+bool SettingsFolder::ReloadLearned(EngineSession& session) {
+    const fs::path path = dir_.empty() ? fs::path() : dir_ / kLearnedFile;
+    const Stamp stamp = StampOf(path);
+    if (read_ && stamp == learned_stamp_) return false;
+    learned_stamp_ = stamp;
+    const bool had_problems = !learned_problems_.empty();
+    learned_problems_.clear();
+    json::Value e = Event("learned");
+    if (!stamp.exists) {
+        learned_text_.clear();
+        if (!learned_loaded_) return had_problems;
+        // The file is gone: everything learned is forgotten (§10.1).
+        e.Set("value", json::Null());
+        Send(session, e);
+        learned_loaded_ = false;
+        return true;
+    }
+    std::string text;
+    if (!ReadFile(path, &text)) {
+        // Another process may be replacing it right now: read it again at the next look.
+        learned_stamp_ = Stamp{};
+        return had_problems;
+    }
+    // What this process wrote last, or read last: the session has it already.
+    if (learned_loaded_ && text == learned_text_) return had_problems;
+    auto value = json::Parse(text);
+    if (!value || !value->IsObject()) {
+        learned_problems_.push_back(Error(kLearnedFile, "", "bad-json", kNotJson));
+        return true;
+    }
+    e.Set("value", std::move(*value));
+    const json::Value reply = Send(session, e);
+    TakeProblems(reply, kLearnedFile, "", &learned_problems_);
+    if (reply.GetBool("ok", false)) {
+        learned_loaded_ = true;
+        learned_text_ = std::move(text);
+    }
+    return true;
+}
+
+bool SettingsFolder::WriteLearned(const json::Value& learned) {
+    if (dir_.empty() || !learned.IsObject()) return false;
+    const std::string text = LearnedText(learned);
+    const fs::path path = dir_ / kLearnedFile;
+    // A temporary file of this process's own: other processes write theirs at the same time.
+#ifdef _WIN32
+    const unsigned long pid = GetCurrentProcessId();
+#else
+    const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+    const fs::path tmp = dir_ / ("." + std::string(kLearnedFile) + "." + std::to_string(pid) + ".tmp");
+    std::error_code ec;
+    fs::create_directories(dir_, ec);
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out << text;
+        out.close();
+        if (!out) {
+            fs::remove(tmp, ec);
+            return false;
+        }
+    }
+#ifdef _WIN32
+    // A process reading the file at this moment holds it open: then the rename waits a little.
+    bool moved = false;
+    for (int attempt = 0; attempt < 3 && !moved; ++attempt) {
+        if (attempt > 0) Sleep(5);
+        moved = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    }
+#else
+    fs::rename(tmp, path, ec);
+    const bool moved = !ec;
+#endif
+    if (!moved) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    // The stamp stays as it was: the next reload sees the file changed, finds this text, and sends
+    // nothing. Another process's write in between is read then.
+    learned_text_ = text;
+    learned_loaded_ = true;
+    learned_problems_.clear();
     return true;
 }
 

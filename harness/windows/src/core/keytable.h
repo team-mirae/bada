@@ -20,7 +20,7 @@ inline const char* ModeName(Mode m) { return m == Mode::kHenkan ? "henkan" : "mu
 
 // What was wrong with a file, as the engine reports it (§6.6), with the file it was in.
 struct Problem {
-    std::string file;   // "settings.json", "layouts/my.json", "dictionary.json"
+    std::string file;   // "settings.json", "layouts/my.json", "dictionary.json", "learned.json"
     std::string path;   // where in the file: "keys.bindings[3].do[0]"
     std::string code;   // "bad-value", "unknown-action", ...
     std::string message;

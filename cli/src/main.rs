@@ -32,6 +32,7 @@ bada, the command line (every command takes --json: one JSON object on stdout, e
   bada layout copy <id> <new-id> | validate <file>
   bada dict show | remove <word> | import <file>
   bada dict add <word> [--negative] [--language korean|english|japanese]
+  bada learned show | forget                    what was learned from your choices; forget it
   bada type [--profile <id>] \"<keys>\"          type on the engine with no text field
   bada state                                    the input method's published state
   bada schema settings | layout | keys
@@ -260,6 +261,8 @@ fn main() -> ExitCode {
         (Some("dict"), Some("add")) if a.words.len() == 3 && a.only(&["--negative", "--language"]) => commands::dict_add(&folder, w(2).unwrap(), a.flag("--negative"), a.value("--language")),
         (Some("dict"), Some("remove")) if a.words.len() == 3 && a.only(&[]) => commands::dict_remove(&folder, w(2).unwrap()),
         (Some("dict"), Some("import")) if a.words.len() == 3 && a.only(&[]) => commands::dict_import(&folder, w(2).unwrap()),
+        (Some("learned"), Some("show")) if a.words.len() == 2 && a.only(&[]) => commands::learned_show(&folder),
+        (Some("learned"), Some("forget")) if a.words.len() == 2 && a.only(&[]) => commands::learned_forget(&folder),
         (Some("type"), Some(keys)) if a.words.len() == 2 && a.only(&["--profile"]) => typing::run(&folder, a.value("--profile"), keys),
         _ => return usage(),
     };

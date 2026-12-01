@@ -55,6 +55,12 @@ std::unique_ptr<Session> Session::Create(Options options, std::string* error) {
     return s;
 }
 
+void Session::Learn(const Reply& reply) {
+    const json::Value* learned = reply.raw.Get("learned");
+    if (!learned || !learned->IsObject()) return;
+    if (!folder_.WriteLearned(*learned)) Log("learned.json: can't be written; the next choice tries again");
+}
+
 void Session::Log(const std::string& line) const {
     if (options_.log) options_.log(line);
 }
@@ -152,8 +158,12 @@ Context::Context(Session& session) : session_(session), engine_(*session.engine_
 
 Reply Context::Send(const std::string& event_json, HostField& field) {
     const Reply first = ParseReply(engine_.Send(event_json));
-    const Reply shown =
-        Apply(first, field, [this](const std::string& answer) { return ParseReply(engine_.Send(answer)); });
+    session_.Learn(first);
+    const Reply shown = Apply(first, field, [this](const std::string& answer) {
+        Reply r = ParseReply(engine_.Send(answer));
+        session_.Learn(r);
+        return r;
+    });
     if (shown.ok) last_ = shown;
     else if (shown.error_code == "panic") last_ = Reply{};  // the engine reset itself: nothing shows
     return first;

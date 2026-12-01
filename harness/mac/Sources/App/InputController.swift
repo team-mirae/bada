@@ -194,10 +194,12 @@ final class BadaInputController: IMKInputController, TextTarget {
         target = client
         defer { target = nil }
         var final = reply
+        Bada.keep(learnedFrom: reply)
         ReplyApplier.apply(reply, to: self) { [engine] event in
             // The engine asked for text (`ask`): answered once, with one `text` event.
             let answer = engine?.send(event) ?? Reply.none
             if answer.ok { final = answer }
+            Bada.keep(learnedFrom: answer)
             return answer
         }
         if final.ok {
@@ -325,6 +327,9 @@ final class BadaInputController: IMKInputController, TextTarget {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettings(_:)), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Open Settings Folder", action: #selector(openSettingsFolder(_:)), keyEquivalent: ""))
+        if FileManager.default.fileExists(atPath: Bada.folder.appendingPathComponent("learned.json").path) {
+            menu.addItem(NSMenuItem(title: "Forget What bada Learned", action: #selector(forgetLearned(_:)), keyEquivalent: ""))
+        }
         if !AXIsProcessTrusted() || !HIDKeys.isAllowed {
             menu.addItem(NSMenuItem(title: "Allow Language Keys Everywhere…", action: #selector(allowKeys(_:)), keyEquivalent: ""))
         }
@@ -361,6 +366,11 @@ final class BadaInputController: IMKInputController, TextTarget {
     @objc func openSettingsFolder(_ sender: Any?) {
         try? FileManager.default.createDirectory(at: Bada.folder, withIntermediateDirectories: true)
         NSWorkspace.shared.open(Bada.folder)
+    }
+
+    /// Deletes learned.json: the layouts' weights are as the settings give them again (§8.4).
+    @objc func forgetLearned(_ sender: Any?) {
+        Bada.forgetLearned()
     }
 
     /// Asks for Accessibility (the key tap) and Input Monitoring (the PC boards' keys and Caps Lock).

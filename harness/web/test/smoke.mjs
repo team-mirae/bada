@@ -515,7 +515,7 @@ await test("the harness is a host of the settings page: the folder is storage", 
   assert.deepEqual(await host.info(), { platform: "web", harness: S.WEB, version, folder: "this browser's local storage", embedded: true });
   assert.equal((await host.describe()).abi.major, 2);
   assert.deepEqual((await host.stock()).map(l => [l.id, JSON.parse(l.text).id]), [["en-qwerty", "en-qwerty"], ["ko-2-set", "ko-2-set"], ["ja-kana", "ja-kana"]]);
-  assert.deepEqual(await host.files(), { settings: null, dictionary: null, layouts: [], history: [] }, "a new install: nothing kept");
+  assert.deepEqual(await host.files(), { settings: null, dictionary: null, learned: null, layouts: [], history: [] }, "a new install: nothing kept");
   // A check changes nothing; a write is taken, kept and in effect.
   const checked = await host.check({ settings: two() });
   assert.deepEqual([checked.ok, checked.problems, checked.layouts.length, h.profiles.length, storage.getItem(S.STORE.settings)], [true, [], 11, 0, null]);
@@ -554,6 +554,37 @@ await test("the user dictionary from storage", async () => {
   const wrong = h.loadDictionary('{"format": "something-else"}');
   assert.deepEqual([wrong.ok, wrong.problems[0].level, h.dictionary, storage.getItem(S.STORE.dictionary)], [false, "error", { positive: 5, negative: 3 }, example]);
   assert.deepEqual([h.loadDictionary("").ok, h.dictionary, storage.getItem(S.STORE.dictionary)], [true, { positive: 0, negative: 0 }, null]);
+});
+
+await test("what is learned from choices is kept, given back, and forgotten (§8.4)", async () => {
+  const learning = JSON.parse(two());
+  learning.engine.henkan.learn = true;
+  const { h, storage } = await page(new Memory({ [S.STORE.settings]: S.print(learning) }));
+  h.enter("henkan", "work");
+  type(h, "gks");
+  tap(h, "Enter");
+  const kept = JSON.parse(storage.getItem(S.STORE.learned));
+  const counts = kept.profiles.work.layouts;
+  assert.deepEqual([kept.format, counts["ko-2-set"].top, counts["en-qwerty"].below], ["bada-learned/1", 1, 1]);
+  assert.deepEqual(h.engine.init.learned, kept, "a restart of the engine gives it back");
+  // A new page starts its session with what was kept.
+  const again = await page(storage);
+  assert.deepEqual(again.h.engine.send(null, { type: "learned" }).learned, kept);
+  // Forgetting, through the settings page's host: the session's, and storage's.
+  const host = webHost(() => again.h, () => ({}));
+  assert.equal((await host.files()).learned.text, JSON.stringify(kept));
+  const forgot = await host.remove("learned.json");
+  assert.deepEqual([forgot.ok, forgot.files.learned, storage.getItem(S.STORE.learned)], [true, null, null]);
+  assert.deepEqual(again.h.engine.send(null, { type: "learned" }).learned, { format: "bada-learned/1", profiles: {} });
+  // What storage has that isn't bada-learned/1 is published, and changes nothing.
+  const broken = await page(new Memory({ [S.STORE.learned]: '{"format": "bada-learned/1", "profiles": {}, "words": ["x"]}' }));
+  assert.deepEqual(broken.h.published().harness.problems.map(p => `${p.file} ${p.level}`), ["learned.json error"]);
+  // Learning off: nothing is kept.
+  const off = await page(new Memory({ [S.STORE.settings]: two() }));
+  off.h.enter("henkan", "work");
+  type(off.h, "gks");
+  tap(off.h, "Enter");
+  assert.equal(off.storage.getItem(S.STORE.learned), null);
 });
 
 await test("the published state is bada-compatible-state/2", async () => {

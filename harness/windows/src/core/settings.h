@@ -1,11 +1,11 @@
 // The settings folder (docs/bada-compatible-v2.md §10.1): %APPDATA%\bada, with settings.json
-// (`bada-settings/2`), layouts\*.json and dictionary.json. The harness reads them, feeds the engine
-// (`layout`, `settings` and `dictionary` events, in that order), keeps the key table and its own
-// part, and reads them again when a file changed.
+// (`bada-settings/2`), layouts\*.json, dictionary.json and learned.json. The harness reads them,
+// feeds the engine (`layout`, `settings`, `dictionary` and `learned` events, in that order), keeps
+// the key table and its own part, and reads them again when a file changed.
 //
 // A file that can't be used changes nothing: what was in effect stays, and what was wrong is kept
-// as problems, for the published state (§6.7). Nothing is ever written here, and nothing is read
-// from the registry.
+// as problems, for the published state (§6.7). The one file written here is learned.json, what the
+// engine learned from the user's choices (§8.4). Nothing is read from the registry.
 #pragma once
 
 #include <cstdint>
@@ -73,8 +73,14 @@ public:
 
     const std::filesystem::path& dir() const { return dir_; }
     const Loaded& loaded() const { return loaded_; }
-    // What was wrong with the files last read: settings, then layouts, then the dictionary.
+    // What was wrong with the files last read: settings, then layouts, then the dictionary, then
+    // learned.json.
     std::vector<Problem> problems() const;
+
+    // Writes what the engine learned (a reply's `learned`, §8.4) to learned.json: a temporary file,
+    // then a rename over the old one. Every process writes all its counts, and the last write wins.
+    // False when it couldn't be written: the next choice writes again.
+    bool WriteLearned(const json::Value& learned);
 
 private:
     // A file's identity on disk, to tell when it changed.
@@ -95,6 +101,7 @@ private:
     bool ReloadLayouts(EngineSession& session);
     bool ReloadSettings(EngineSession& session, bool layouts_changed);
     bool ReloadDictionary(EngineSession& session);
+    bool ReloadLearned(EngineSession& session);
 
     std::filesystem::path dir_;
     Preset detected_;
@@ -109,7 +116,17 @@ private:
     Stamp dictionary_stamp_;
     bool dictionary_loaded_ = false;
     std::vector<Problem> dictionary_problems_;
+
+    Stamp learned_stamp_;
+    bool learned_loaded_ = false;
+    // learned.json's text as the session has it: last read, or last written by this process. A
+    // file that changed to this text isn't sent again, so a process doesn't read back its own write.
+    std::string learned_text_;
+    std::vector<Problem> learned_problems_;
 };
+
+// The text of learned.json for what the engine learned: one line of JSON.
+std::string LearnedText(const json::Value& learned);
 
 // Reads a whole file, without a UTF-8 byte order mark. False when it can't be read.
 bool ReadFile(const std::filesystem::path& path, std::string* out);

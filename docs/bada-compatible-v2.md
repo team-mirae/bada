@@ -1249,6 +1249,7 @@ and writes the folder above, and installs releases. Everything the settings page
 | `bada keys list` \| `bind <key> <action>…` \| `unbind <key>` \| `available` | The key table (§9). `available` is what the harness detects now |
 | `bada layout list` \| `show <id>` \| `add <file>` \| `set <id> <path> <json>` \| `remove <id>` \| `reset <id>` \| `copy <id> <new-id>` \| `validate <file>` \| `missing <id>` | Layouts, stock and the user's. `reset` restores a stock layout. `missing` prints what a layout can't type on JIS, and its free slots (§7.4). A change to a stock layout is refused without `--modify-stock`, and the answer says why (§7.7); with it, and for any new id, the warning is in the output |
 | `bada dict show` \| `add <word>` \| `remove <word>` \| `import <file>` | The user dictionary |
+| `bada learned show` \| `forget` | What was learned from the user's choices (§8.4): the counts, and the weights they make. `forget` deletes `learned.json` |
 | `bada type --profile <id> "<keys>"` | Types on the engine with no text field and prints the result: a way to test a profile or a custom layout |
 | `bada state` | The published state (§6.7), read-only |
 | `bada schema [settings\|layout\|keys]` | The JSON Schemas |

@@ -364,8 +364,131 @@ void TestSettingsFolder() {
     for (const Problem& p : folder.problems()) bad |= p.file == "dictionary.json" && p.code == "bad-json";
     Check(bad, "a dictionary that isn't JSON is a problem");
 
+    // What was learned (§8.4): given to the engine with a `learned` event, its problems kept.
+    const auto learned = [&]() {
+        const auto reply = json::Parse(session->Send(R"({"type": "learned"})"));
+        const json::Value* l = reply ? reply->Get("learned") : nullptr;
+        return l ? *l : json::Value{};
+    };
+    const auto problem = [&](const char* code) {
+        for (const Problem& p : folder.problems()) {
+            if (p.file == "learned.json" && p.code == code) return true;
+        }
+        return false;
+    };
+    const std::string counts = R"({"format": "bada-learned/1", "profiles": {"work": {"choices": 3,
+        "layouts": {"en-qwerty": {"top": 0, "passed": 0, "below": 3, "chosen": 3}}}}})";
+    const std::string empty = R"({"format": "bada-learned/1", "profiles": {}})";
+    WriteFile(dir / "learned.json", counts);
+    Check(folder.Changed(), "the watch sees learned.json written");
+    Check(folder.Reload(*session), "learned.json is read");
+    Check(json::Equal(learned(), *json::Parse(counts)), "the engine has the file's counts");
+    WriteFile(dir / "learned.json", "nope");
+    folder.Reload(*session);
+    Check(problem("bad-json"), "learned.json that isn't JSON is a problem");
+    Check(json::Equal(learned(), *json::Parse(counts)), "…and changes nothing");
+    WriteFile(dir / "learned.json", R"({"format": "bada-learned/1", "profiles": {}, "words": ["x"]})");
+    folder.Reload(*session);
+    Check(problem("unknown-field") && !problem("bad-json"), "the engine's problem with learned.json is kept, with its file");
+    Check(json::Equal(learned(), *json::Parse(counts)), "…and changes nothing");
+    fs::remove(dir / "learned.json");
+    Check(folder.Changed(), "the watch sees learned.json removed");
+    Check(folder.Reload(*session), "a removed learned.json is read");
+    Check(json::Equal(learned(), *json::Parse(empty)), "removed, everything learned is forgotten");
+    Check(!problem("unknown-field"), "…and its problems go");
+
+    // What the harness writes itself: the file, whole, and never sent back to the engine.
+    const auto written = json::Parse(counts);
+    Check(folder.WriteLearned(*written), "learned.json is written");
+    std::string text;
+    Check(ReadFile(dir / "learned.json", &text) && json::Equal(*json::Parse(text), *written), "…with the counts");
+    Check(!fs::exists(dir / ("." + std::string("learned.json.") + std::to_string(::getpid()) + ".tmp")),
+          "…through a temporary file that is gone");
+    folder.Changed();
+    Check(!folder.Reload(*session), "the file it wrote isn't read again");
+    Check(json::Equal(learned(), *json::Parse(empty)), "…and isn't sent back to the engine");
+    // Another process writes it: then it is read.
+    WriteFile(dir / "learned.json", counts);
+    folder.Reload(*session);
+    Check(json::Equal(learned(), *json::Parse(counts)), "learned.json written by another process is read");
+    // Removed after this process wrote it: the engine forgets.
+    Check(folder.WriteLearned(*json::Parse(empty)), "learned.json is written again");
+    fs::remove(dir / "learned.json");
+    Check(folder.Reload(*session) && json::Equal(learned(), *json::Parse(empty)), "removed, it is forgotten");
+
+    // At the start, the file is given to a new session (§3.3).
+    WriteFile(dir / "learned.json", counts);
+    {
+        const auto fresh = EngineSession::Create(data.get(), InitJson("0.1.0"), &error);
+        Check(fresh != nullptr, "another engine session: " + error);
+        if (fresh) {
+            SettingsFolder again(dir);
+            again.Reload(*fresh);
+            const auto reply = json::Parse(fresh->Send(R"({"type": "learned"})"));
+            const json::Value* l = reply ? reply->Get("learned") : nullptr;
+            Check(l && json::Equal(*l, *json::Parse(counts)), "a new session starts with what was learned");
+        }
+    }
+
     std::error_code ec;
     fs::remove_all(dir, ec);
+}
+
+// Learning from choices (§8.4): a reply that learned is written to learned.json, only with
+// henkan.learn on, and the harness doesn't take its own file back.
+void TestLearning() {
+    for (const bool on : {true, false}) {
+        const std::string settings = std::string(R"({"format": "bada-settings/2", "engine": {
+            "muhenkan": {"layout": "en-qwerty"}, "henkan": {"learn": )") + (on ? "true" : "false") +
+            R"(, "profiles": [{"id": "work", "name": "work", "layouts": ["ko-2-set", "en-qwerty"]}]}},
+            "keys": {"bindings": [{"on": "F13", "do": ["profile:work"]}]}})";
+        Rig rig(on ? "learn-on" : "learn-off", settings.c_str());
+        if (!rig.session) return;
+        Context ctx(*rig.session);
+        test::TextModel field;
+        const ContextInfo info{"app", false};
+        ctx.FocusIn(field, info);
+        Check(ctx.KeyDown(Key("F13"), field, info) && rig.session->profile() == "work", "the work profile");
+        Type(ctx, field, {{"KeyG", "g"}, {"KeyK", "k"}, {"KeyS", "s"}}, info);
+        Check(field.menu.rows.size() >= 2, "rows of two layouts");
+        const std::uint64_t generation = rig.session->generation();
+        ctx.KeyDown(Key("Enter", "\r"), field, info);
+        const fs::path file = rig.dir / "learned.json";
+        if (!on) {
+            Check(!fs::exists(file), "learning off: nothing is written");
+            continue;
+        }
+        std::string text;
+        const auto written = ReadFile(file, &text) ? json::Parse(text) : std::nullopt;
+        const json::Value* layouts = nullptr;
+        if (written) {
+            if (const json::Value* p = written->Get("profiles")) {
+                if (const json::Value* w = p->Get("work")) layouts = w->Get("layouts");
+            }
+        }
+        Check(written && written->GetString("format") == "bada-learned/1" && layouts, "a choice is written to learned.json");
+        if (layouts) {
+            const json::Value* ko = layouts->Get("ko-2-set");
+            const json::Value* en = layouts->Get("en-qwerty");
+            Check(ko && en && ko->GetNumber("top") == 1 && en->GetNumber("below") == 1, "…with its counts");
+        }
+        Check(!rig.session->WatchFired() && rig.session->generation() == generation,
+              "the harness's own write changes nothing when the watch sees it");
+        // The next choice writes all the counts again.
+        Type(ctx, field, {{"KeyG", "g"}, {"KeyK", "k"}, {"KeyS", "s"}}, info);
+        ctx.KeyDown(Key("Enter", "\r"), field, info);
+        const auto again = ReadFile(file, &text) ? json::Parse(text) : std::nullopt;
+        const json::Value* ko = nullptr;
+        if (again && again->Get("profiles") && again->Get("profiles")->Get("work") &&
+            again->Get("profiles")->Get("work")->Get("layouts")) {
+            ko = again->Get("profiles")->Get("work")->Get("layouts")->Get("ko-2-set");
+        }
+        Check(ko && ko->GetNumber("top") == 2, "the next choice is added to what was written");
+        bool problems = false;
+        for (const Problem& p : rig.session->problems()) problems |= p.file == "learned.json";
+        Check(!problems, "no problem with learned.json");
+        ctx.FocusOut(field);
+    }
 }
 
 void TestApply() {
@@ -831,6 +954,7 @@ int main() {
     TestNewInstall();
     TestTyping();
     TestData();
+    TestLearning();
     TestToggleKey();
     TestTwoFieldsAndSecure();
     TestPairsAndLock();
