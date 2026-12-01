@@ -79,8 +79,9 @@ cargo clippy --workspace --all-targets
 
 The settings page has its own tests, with no browser: `node settings/test/all.mjs`.
 
-`tools/conformance` replays transcripts on a built engine (its README has the command). Each
-harness's README has its own build and test commands. When the key table's rules change (the
+`tools/conformance` replays transcripts on a built engine (its README has the command).
+`tools/keymodel` builds `engine/data/key-models.bin`: run it again after a change to a stock
+layout's keys (its README). Each harness's README has its own build and test commands. When the key table's rules change (the
 standard's §9), the cases in `docs/cases/key-table.json` change with them.
 
 To redraw `docs/layouts.html`:

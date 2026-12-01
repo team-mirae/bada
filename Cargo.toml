@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/compat", "engine", "tools/conformance", "tools/sign", "cli"]
+members = ["crates/compat", "engine", "tools/conformance", "tools/sign", "tools/keymodel", "cli"]
 
 [workspace.package]
 # One version for everything in the repository: it is the VERSION file's (crates/compat checks).
-version = "0.3.3"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
