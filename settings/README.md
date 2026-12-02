@@ -37,10 +37,10 @@ the page's own, is refused (403). Bodies and answers are JSON.
 | `info()` | `GET /api/info` | `{platform, harness, version, folder, embedded}`: `mac`, `windows`, `linux` or `web`; the harness's id; bada's version; the folder as the user would write it; whether the page is in the input method's own window |
 | `describe()` | `GET /api/describe` | The engine's `P_describe` answer |
 | `stock()` | `GET /api/stock` | `[{id, text}]`: the stock layouts' files |
-| `files()` | `GET /api/files` | `{settings, dictionary, layouts, history}`: `settings` and `dictionary` are `{text, modified}` or null when there is no file; `layouts` is `[{id, text, modified}]`, the user's own; `history` is `[{name, modified}]`, newest first. `modified` is seconds since 1970 |
+| `files()` | `GET /api/files` | `{settings, dictionary, learned, layouts, history}`: `settings`, `dictionary` and `learned` are `{text, modified}` or null when there is no file; `layouts` is `[{id, text, modified}]`, the user's own; `history` is `[{name, modified}]`, newest first. `modified` is seconds since 1970 |
 | `check(what)` | `POST /api/check` | `what` is `{settings: text}`, `{layout: text}` or `{dictionary: text}`. `{ok, problems, layouts}`: `problems` are `[{path, code, message, level}]` with paths into the file; `layouts` is the session's layouts as `P_describe.layouts` has them, the user's own included. Nothing is written |
 | `write(name, text)` | `POST /api/write` | `name` is `settings.json`, `dictionary.json` or `layouts/<id>.json`. Checked as `check` does, and refused (`ok: false`) with an error-level problem. Written to a temporary file and renamed. `{ok, problems, files}` |
-| `remove(name)` | `POST /api/remove` | `dictionary.json` or `layouts/<id>.json`. `{ok, files}` |
+| `remove(name)` | `POST /api/remove` | `dictionary.json`, `learned.json` (forgets what was learned, §8.4) or `layouts/<id>.json`. `{ok, files}` |
 | `undo(name)` | `POST /api/undo` | Puts a file of `history/` back as `settings.json`. `{ok, problems, files}` |
 | `state()` | `GET /api/state` | The published state (§6.7), or null when the input method isn't running |
 | `reveal()` | `POST /api/reveal` | Shows the folder in the file manager. `{ok}` |
@@ -53,5 +53,8 @@ the page's own, is refused (403). Bodies and answers are JSON.
 - **Every save of `settings.json` keeps the file it replaced** in `history/`, as
   `settings-<yyyymmdd>-<hhmmss>.json` (the time in UTC), and the last 20 are kept. Writing the text
   the file already has writes nothing.
+- **`learned.json` is the input method's**: it writes the file (§8.4), and the page only reads it
+  and removes it. The Profiles tab has the switch, `engine.henkan.learn`, what each profile has
+  learned, and *Forget what bada learned*.
 - **Names are checked, not trusted**: a layout's file is `layouts/<its id>.json`, an id is a slug
   (§7.1), and nothing outside the folder is read or written.

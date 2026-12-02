@@ -7,7 +7,7 @@
     uv run tools/validate/validate.py
 
 - every schema in docs/schemas is a valid JSON Schema (draft 2020-12);
-- every example in docs/schemas/examples validates, and every entry of invalid.json is refused;
+- every example in docs/schemas/examples validates (learned.json against learned.schema.json too), and every entry of invalid.json is refused;
 - every layout in engine/layouts validates against the layout schema, and the stock eleven are there;
 - what each layout types on the 48 keys: the ASCII symbols it has no key for (design §6.4);
 - the settings example only names layouts, profiles and actions that exist;
@@ -116,7 +116,7 @@ for path in sorted(SCHEMAS.glob("*.schema.json")):
 print("examples")
 for name, file, many in [("event", "events.json", True), ("reply", "replies.json", True), ("settings", "settings.json", False),
                          ("layout", "layout.json", False), ("describe", "describe.json", False),
-                         ("tide-translator", "tide-translator.json", False)]:
+                         ("tide-translator", "tide-translator.json", False), ("learned", "learned.json", False)]:
     value = load(EXAMPLES / file)
     for i, item in enumerate(value if many else [value]):
         label = "%s[%d] %s" % (file, i, item.get("type", "")) if many else file
@@ -128,14 +128,16 @@ for i, item in enumerate(load(EXAMPLES / "invalid.json")):
     else:
         fail(what, "was accepted")
 
-# bada-tide §7: a translator's send templates must not begin like a known dangerous request.
+# bada-tide §10: a translator's send templates must not begin like a known dangerous request.
 TIDE_DENY_PFU = ["AA AA E%X" % i for i in range(8)] + ["AA AA 86", "AA AA 04", "AA AA 07", "AA AA 08", "AA AA D0"]
 TIDE_DENY_VIA = ["05", "07", "0B", "0C", "12", "13"]
 
 
 def tide_refused(translator):
-    """The send template that bada-tide §7 refuses, or None."""
-    for msg in ("hello", "state"):
+    """The send template that bada-tide §10 refuses, or None."""
+    for msg in ("pair", "unpair_all", "unpair", "hello", "auth", "state"):
+        if msg not in translator:
+            continue
         send = translator[msg]["send"].upper()
         if any(send.startswith(p) for p in TIDE_DENY_PFU):
             return msg

@@ -1,11 +1,12 @@
 //! The command line's commands on the settings folder (the standard, §10.2): `settings`, `profile`,
-//! `keys`, `dict`, `schema`. Each answers an `Answer`; nothing here asks a question.
+//! `keys`, `dict`, `learned`, `schema`. Each answers an `Answer`; nothing here asks a question.
 
+use bada::learn::Learned;
 use bada_compat::Problem;
 use serde_json::{Value, json};
 
 use crate::edit::{self, Answer};
-use crate::folder::Folder;
+use crate::folder::{Folder, LEARNED};
 use crate::keys::{On, is_action, is_layout_id, is_profile_id};
 use crate::path;
 
@@ -385,6 +386,58 @@ pub fn dict_import(folder: &Folder, file: &str) -> Answer {
     };
     a.problems = outcome.problems;
     a
+}
+
+// MARK: learned (§8.4)
+
+/// `learned show`: what was learned from the user's choices, with each layout's learned weight.
+/// Nothing learned: `learned` is null.
+pub fn learned_show(folder: &Folder) -> Answer {
+    let text = match std::fs::read_to_string(folder.dir.join(LEARNED)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Answer::ok(json!({"learned": null}), "Nothing was learned.");
+        }
+        Err(e) => return Answer::failed("not-read", e.to_string()),
+    };
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => return Answer::failed("bad-json", format!("{LEARNED} isn't JSON: {e}")),
+    };
+    let learned = match Learned::parse(&value) {
+        Ok(l) => l,
+        Err(problems) => return Answer::failed("invalid", format!("{LEARNED} isn't bada-learned/1")).with_problems(problems),
+    };
+    let mut lines = Vec::new();
+    let mut weights = serde_json::Map::new();
+    for (profile, counts) in value["profiles"].as_object().into_iter().flatten() {
+        lines.push(format!("{profile}: {} choices", counts["choices"].as_f64().unwrap_or(0.0)));
+        let mut of = serde_json::Map::new();
+        for (layout, c) in counts["layouts"].as_object().into_iter().flatten() {
+            let weight = learned.weight(profile, layout);
+            let n = |k: &str| c[k].as_f64().unwrap_or(0.0);
+            lines.push(format!(
+                "  {layout}: weight {weight:.3} (top {}, passed {}, below {}, chosen {})",
+                n("top"), n("passed"), n("below"), n("chosen"),
+            ));
+            of.insert(layout.clone(), json!(weight));
+        }
+        weights.insert(profile.clone(), Value::Object(of));
+    }
+    if lines.is_empty() {
+        lines.push("Nothing was learned.".into());
+    }
+    Answer::ok(json!({"learned": value, "weights": weights}), lines.join("\n"))
+}
+
+/// `learned forget`: removes `learned.json`. The input method sees it go and forgets too.
+pub fn learned_forget(folder: &Folder) -> Answer {
+    let outcome = folder.remove(LEARNED);
+    if outcome.ok {
+        Answer::ok(json!({"removed": LEARNED}), "Forgot what bada learned.")
+    } else {
+        Answer { ok: false, value: json!({"removed": null}), text: String::new(), problems: outcome.problems }
+    }
 }
 
 // MARK: schema

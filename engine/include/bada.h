@@ -1,4 +1,4 @@
-/* bada: a bada-compatible v2.0 engine (docs/bada-compatible-v2.md).
+/* bada: a bada-compatible v2.1 engine (docs/bada-compatible-v2.md).
  * Written by bada-compat's export!: don't edit it. */
 #ifndef BADA_H
 #define BADA_H

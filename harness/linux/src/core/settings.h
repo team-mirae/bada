@@ -1,7 +1,8 @@
 // The settings folder (docs/bada-compatible-v2.md §10.1): ~/.config/bada, with settings.json
-// (`bada-settings/2`), layouts/*.json and dictionary.json. The harness reads them, feeds the engine
-// (`layout`, `settings` and `dictionary` events, in that order), keeps the key table and its own
-// part, and watches the folder to do it again when a file changes.
+// (`bada-settings/2`), layouts/*.json, dictionary.json and learned.json. The harness reads them,
+// feeds the engine (`layout`, `settings`, `dictionary` and `learned` events, in that order), keeps
+// the key table and its own part, and watches the folder to do it again when a file changes. It
+// writes learned.json itself, with what the engine learned from the user's choices (§8.4).
 //
 // A file that can't be used changes nothing: what was in effect stays, and what was wrong is kept
 // as problems, for the published state (§6.7).
@@ -53,8 +54,13 @@ public:
 
     const std::filesystem::path& dir() const { return dir_; }
     const Loaded& loaded() const { return loaded_; }
-    // What was wrong with the files last read: settings, then layouts, then the dictionary.
+    // What was wrong with the files last read: settings, then layouts, the dictionary, learned.json.
     std::vector<Problem> problems() const;
+
+    // Writes what the engine learned (a reply's `learned`, §8.4) to learned.json: a temporary file,
+    // then a rename. The file this writes isn't sent back to the engine when the watch sees it.
+    // False when it can't be written.
+    bool WriteLearned(const json::Value& learned);
 
     // Turns readable when something in the folder changes (inotify); -1 when it can't be watched.
     // The frontend puts it in its event loop and calls Changed(), then Reload().
@@ -84,6 +90,7 @@ private:
     bool ReloadLayouts(EngineSession& session);
     bool ReloadSettings(EngineSession& session, bool layouts_changed);
     bool ReloadDictionary(EngineSession& session);
+    bool ReloadLearned(EngineSession& session);
     void Watch();
 
     std::filesystem::path dir_;
@@ -98,6 +105,11 @@ private:
     Stamp dictionary_stamp_;
     bool dictionary_loaded_ = false;
     std::vector<Problem> dictionary_problems_;
+
+    Stamp learned_stamp_;
+    bool learned_loaded_ = false;   // the engine has the file's counts, or the ones written here
+    std::string learned_written_;   // the text this process last wrote; "" none
+    std::vector<Problem> learned_problems_;
 
     int watch_ = -1;
     int wd_dir_ = -1, wd_layouts_ = -1, wd_parent_ = -1;

@@ -1152,7 +1152,7 @@ void TestStateBlock() {
           "an empty text publishes nothing");
 }
 
-// bada-tide's status, as the helper published it, in the state (bada-tide §8): `harness.tide` and
+// bada-tide's status, as the helper published it, in the state (bada-tide §9): `harness.tide` and
 // the translators' problems. A session with no tide hook has no `tide` at all.
 void TestTideState() {
     {
@@ -1199,6 +1199,98 @@ void TestTideState() {
 
 }  // namespace
 
+void TestLearning() {
+    // §8.4: a choice writes learned.json; the file is given back at the start and when it changes.
+    const char* settings = R"({"format": "bada-settings/2", "engine": {"muhenkan": {"layout": "en-qwerty"},
+        "henkan": {"learn": true, "profiles": [{"id": "work", "name": "work", "layouts": ["ko-2-set", "en-qwerty"]}]}}})";
+    Rig rig("learn", settings);
+    if (!rig.session) return;
+    Context ctx(*rig.session);
+    test::TextModel field;
+    const ContextInfo info{"app.exe", false};
+    const fs::path file = rig.dir / "learned.json";
+    auto stored = [&]() {
+        std::string text;
+        if (!ReadFile(file, &text)) return json::Value{};
+        auto v = json::Parse(text);
+        return v ? *v : json::Value{};
+    };
+    auto work = [](const json::Value& v) -> const json::Value* {
+        const json::Value* profiles = v.Get("profiles");
+        return profiles ? profiles->Get("work") : nullptr;
+    };
+    auto count = [&](const json::Value& v, const char* layout, const char* name) {
+        const json::Value* w = work(v);
+        const json::Value* layouts = w ? w->Get("layouts") : nullptr;
+        const json::Value* l = layouts ? layouts->Get(layout) : nullptr;
+        return l ? l->GetNumber(name, -1) : -1.0;
+    };
+    auto choices = [&]() {
+        const json::Value v = stored();
+        const json::Value* w = work(v);
+        return w ? w->GetNumber("choices", -1) : -1.0;
+    };
+    auto choose = [&]() {
+        Type(ctx, field, {{"KeyG", "g"}, {"KeyK", "k"}, {"KeyS", "s"}}, info);
+        Type(ctx, field, {{"Enter", "\r"}}, info);
+    };
+
+    ctx.Select(Mode::kHenkan, "work", field, info);
+    Type(ctx, field, {{"KeyG", "g"}, {"KeyK", "k"}, {"KeyS", "s"}}, info);
+    Check(!fs::exists(file), "nothing is written before a choice");
+    Type(ctx, field, {{"Enter", "\r"}}, info);
+    const json::Value first = stored();
+    CheckEq(first.GetString("format"), "bada-learned/1", "a choice writes learned.json");
+    Check(count(first, "ko-2-set", "top") == 1 && count(first, "en-qwerty", "below") == 1, "the counts of the choice");
+    Check(!rig.session->Reload(), "a process doesn't read back what it wrote");
+    for (const auto& entry : fs::directory_iterator(rig.dir)) {
+        Check(entry.path().extension() != ".tmp", "no temporary file is left");
+    }
+
+    // Another process: its own session takes the file at its start.
+    std::string error;
+    const auto data = EngineData::Load(&error);
+    const auto other = EngineSession::Create(data.get(), InitJson("0.1.0"), &error);
+    Check(other != nullptr, "a second engine session: " + error);
+    if (!other) return;
+    SettingsFolder folder(rig.dir);
+    folder.Reload(*other);
+    const auto read = json::Parse(other->Send(R"({"type": "learned"})"));
+    Check(read && read->Get("learned") && json::Equal(*read->Get("learned"), first), "the file is given back at the start");
+    // It writes all its counts; the last write wins, and the first process takes them.
+    json::Value theirs = first;
+    theirs.object["profiles"].object["work"].Set("choices", json::Num(100));
+    Check(folder.WriteLearned(theirs), "the other process writes");
+    Check(rig.session->Reload(), "another process's write is read");
+    choose();
+    Check(choices() == 101, "the next choice counts on from the file read: " + std::to_string(choices()));
+
+    // Deleted: everything is forgotten.
+    fs::remove(file);
+    Check(rig.session->Reload(), "learned.json deleted is seen");
+    choose();
+    Check(choices() == 1, "deleting the file forgets: " + std::to_string(choices()));
+
+    // A file that isn't JSON is a problem, and changes nothing.
+    WriteFile(file, "nope");
+    Check(rig.session->Reload(), "a broken learned.json is read");
+    bool bad = false;
+    for (const Problem& p : rig.session->problems()) bad |= p.file == "learned.json" && p.code == "bad-json";
+    Check(bad, "a learned.json that isn't JSON is a problem");
+    choose();
+    Check(choices() == 2, "what was learned stays, and is written again: " + std::to_string(choices()));
+    Check(rig.session->problems().empty(), "the file written again takes its problem with it");
+
+    // Off: nothing is learned, and nothing written.
+    Rig off("unlearned");
+    if (!off.session) return;
+    Context quiet(*off.session);
+    test::TextModel other_field;
+    quiet.Select(Mode::kHenkan, "work", other_field, info);
+    Type(quiet, other_field, {{"KeyG", "g"}, {"KeyK", "k"}, {"KeyS", "s"}, {"Enter", "\r"}}, info);
+    Check(!fs::exists(off.dir / "learned.json"), "with learning off nothing is written");
+}
+
 int main() {
     TestJsonAndKeys();
     TestDescribe();
@@ -1215,5 +1307,6 @@ int main() {
     TestShared();
     TestStateBlock();
     TestTideState();
+    TestLearning();
     return test::Finish("core");
 }

@@ -71,3 +71,35 @@ fn the_dictionary_keeps_a_word_on_one_side() {
     assert!(commands::dict_remove(&f, "데이터센터").ok);
     assert!(!commands::dict_remove(&f, "데이터센터").ok);
 }
+
+#[test]
+fn what_was_learned_is_shown_and_forgotten() {
+    let f = folder("learned");
+    let none = commands::learned_show(&f);
+    assert!(none.ok && none.value["learned"].is_null() && none.text == "Nothing was learned.");
+    let counts = serde_json::json!({"format": "bada-learned/1", "profiles": {"work": {"choices": 12.5,
+        "layouts": {"ko-2-set": {"top": 9, "passed": 1, "below": 3, "chosen": 2},
+                    "en-qwerty": {"top": 3, "passed": 2, "below": 9, "chosen": 1}}}}});
+    std::fs::write(f.dir.join("learned.json"), counts.to_string()).unwrap();
+    let shown = commands::learned_show(&f);
+    assert!(shown.ok, "{:?}", shown.problems);
+    assert_eq!(shown.value["learned"], counts);
+    let weight = shown.value["weights"]["work"]["ko-2-set"].as_f64().unwrap();
+    assert!(weight > 1.0 && weight <= 1.1, "{weight}");
+    assert!(shown.text.contains("ko-2-set: weight"), "{}", shown.text);
+    // A file that isn't bada-learned/1 is said, not shown.
+    std::fs::write(f.dir.join("learned.json"), r#"{"format": "something-else", "profiles": {}}"#).unwrap();
+    assert!(!commands::learned_show(&f).ok);
+    assert!(commands::learned_forget(&f).ok);
+    assert!(!f.dir.join("learned.json").exists());
+    assert!(commands::learned_forget(&f).ok, "nothing to forget is forgotten already");
+    assert!(commands::learned_show(&f).value["learned"].is_null());
+}
+
+#[test]
+fn learning_is_a_setting() {
+    let f = folder("learn");
+    assert!(commands::settings_set(&f, "engine.henkan.learn", "true").ok);
+    assert_eq!(commands::settings_get(&f, "engine.henkan.learn").value["value"], true);
+    assert!(!commands::settings_set(&f, "engine.henkan.learn", "\"yes\"").ok, "learn is a boolean");
+}

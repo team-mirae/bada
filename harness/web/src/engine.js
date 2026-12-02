@@ -16,8 +16,8 @@ const panic = message => ({ ok: false, error: { code: "panic", message } });
 export class Engine {
   /**
    * `wasm`: the module's bytes or a compiled WebAssembly.Module.
-   * `init`: what `P_session_new` is given (§3.3): `harness`, and optionally `layouts`, `settings`
-   * and `dictionary`.
+   * `init`: what `P_session_new` is given (§3.3): `harness`, and optionally `layouts`, `settings`,
+   * `dictionary` and `learned`.
    * `buffers`: the data, as named buffers (§11): `[{name, bytes}]`. Buffers the engine marks
    * `borrow` in `P_describe` are passed with P_BORROWED: they stay in the module's memory.
    *
@@ -168,6 +168,8 @@ export class Engine {
   /** Keeps what a restart must give back: each field's last select, and the session's own. */
   remember(field, event, reply) {
     if (event.type === "select" && field) field.selected = { type: "select", mode: event.mode, profile: event.profile ?? null };
+    // What was learned comes in the reply to the key that learned it, and to a learned event (§8.4).
+    if (reply.learned != null) this.init = { ...this.init, learned: reply.learned };
     if (event.dry) return;
     if (event.type === "settings" && (event.set || event.patch)) this.init = { ...this.init, settings: reply.settings };
     if (event.type === "dictionary" && "value" in event) {

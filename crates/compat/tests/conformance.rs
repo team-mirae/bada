@@ -122,7 +122,7 @@ impl Drop for Field<'_> {
 #[test]
 fn describe_answers_before_anything_is_loaded() {
     let d = read(abi::describe());
-    assert_eq!(d["abi"], json!({"name": "bada-compatible", "major": 2, "minor": 0}));
+    assert_eq!(d["abi"], json!({"name": "bada-compatible", "major": 2, "minor": 1}));
     let events: Vec<&str> = d["events"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     for required in bada_compat::REQUIRED {
         assert!(events.contains(&required), "{required}");

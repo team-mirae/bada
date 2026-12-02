@@ -35,6 +35,7 @@ if CommandLine.arguments.contains("--check") {
     print("muhenkan layout: \(Bada.store?.muhenkanLayout ?? "none"); profiles: \(Bada.profiles.map(\.id))")
     print("key table: \(Bada.table.bindings.map { $0.on.text + " → " + $0.actions.map(\.name).joined(separator: ", ") })")
     for problem in Bada.store?.problems ?? [] { print("\(problem.level): \(problem.file) \(problem.path): \(problem.message)") }
+    print("tide offers: \(TideOffer.offers.map { $0.map(\.id) })")   // shipped translators for keyboards connected now (bada-tide v2 §11)
     print(JSON.text(StatePublisher.current(), pretty: true) ?? "")
     exit(0)
 }

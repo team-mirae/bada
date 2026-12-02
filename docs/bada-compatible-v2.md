@@ -31,8 +31,9 @@ examples; `uv run tools/validate/validate.py` checks them, the stock layouts and
 
 ## 1. Versions
 
-- **v2.0**: this document. An engine reports it as `{"name": "bada-compatible", "major": 2, "minor": 0}`
-  (§3.2).
+- **v2.1**: this document. An engine reports it as `{"name": "bada-compatible", "major": 2, "minor": 1}`
+  (§3.2). v2.1 adds learning from the user's choices (§8.4): the `learned` event, the reply field of
+  that name and `henkan.learn`. A v2.0 harness ignores them, and learns nothing.
 - **A new major version** is a changed function, a changed meaning of a field, or a removed one. A
   harness **must** refuse an engine with another `major`.
 - **A new minor version** adds things a v2.0 reader can ignore: an event type, a reply field, a
@@ -43,10 +44,10 @@ examples; `uv run tools/validate/validate.py` checks them, the stock layouts and
   the command line, every harness), in the `VERSION` file at its root; a platform that is released
   less often skips numbers.
 - **File formats carry their own names**: `bada-settings/2` (§8, §9, §10.1), `bada-layout/3` (§7.5),
-  `bada-compatible-state/2` (§6.7), `bada-key-cases/1` (§9.6), `bada-tide-translator/1`
-  ([bada-tide v1](bada-tide-v1.md)). The user dictionary is still `bada-dictionary`, version 1 (§11).
+  `bada-compatible-state/2` (§6.7), `bada-key-cases/1` (§9.6), `bada-learned/1` (§8.4), `bada-tide-translator/1`
+  ([bada-tide v2](bada-tide-v2.md)). The user dictionary is still `bada-dictionary`, version 1 (§11).
 - **bada-tide** is optional: a link between a harness and a keyboard, so the keyboard reports its
-  language keys directly ([bada-tide v1](bada-tide-v1.md)). It adds nothing to the engine; a harness
+  language keys directly ([bada-tide v2](bada-tide-v2.md)). It adds nothing to the engine; a harness
   that has it says so in `harness.tide` (§6.7).
 
 ## 2. Shape
@@ -167,7 +168,7 @@ Schema: [schemas/describe.schema.json](schemas/describe.schema.json).
 |---|---|
 | `harness.id`, `.version` | Required. The harness's id (§12) and its own version |
 | `harness.features` | What the harness can do: `segments` (it draws them), `pick` (it sends `pick`), `around` (it answers a request for the text around the caret), `rtl` (it draws right to left). **An engine doesn't ask a harness for what it lacks** |
-| `layouts`, `settings`, `dictionary` | Optional. Taken as the events of the same names would take them (§5), in that order: custom layouts, then the `engine` part of the settings file, then the user dictionary |
+| `layouts`, `settings`, `dictionary`, `learned` | Optional. Taken as the events of the same names would take them (§5), in that order: custom layouts, then the `engine` part of the settings file, then the user dictionary, then what was learned |
 
 A problem in `layouts`, `settings` or `dictionary` doesn't fail the session: what is wrong isn't
 loaded, as §6.6 says, and the session starts with the rest (with the engine's defaults, if the
@@ -232,6 +233,7 @@ An event is a JSON object with a `type`. Schema: [schemas/event.schema.json](sch
 | `settings` | no | `set` or `patch`; `dry` | `P_set_settings` |
 | `layout` | no | `value`, or `id` with `value: null`; `dry` | none |
 | `dictionary` | no | `value` | `P_dictionary_load` |
+| `learned` | no | `value` | none |
 
 An engine ignores fields it doesn't know in an event whose type it knows. An unknown `type` answers
 `ok: false` with `unknown-event`, and changes nothing.
@@ -269,7 +271,8 @@ An engine ignores fields it doesn't know in an event whose type it knows. An unk
   `harness` (the default, and what a harness sends when its platform doesn't say which).
 - **`reset`**: drops what's staged. Nothing is committed.
 - **`state`**: changes nothing; the reply is the last one again, with `commit` empty.
-- **`settings`**, **`layout`**, **`dictionary`**: the session's events (§6.6, §7.6, §8, §11).
+- **`settings`**, **`layout`**, **`dictionary`**, **`learned`**: the session's events (§6.6, §7.6,
+  §8, §8.4, §11).
 
 **No focus, app or field information** crosses. What a password field or a terminal gets is the
 harness's choice of what to send.
@@ -314,6 +317,7 @@ fields they don't know.
 | `staged` | `""` | **What `flush` would commit now**, character for character. It may differ from `preedit.text`, which is only what is drawn | `P_state` |
 | `ask` | null | The engine needs text from the harness to finish: `{"selection": "hanja"}` (what for) or `{"around": {"before": 20, "after": 0}}` (how many characters). Answered with one `text` event | `need_selection` |
 | `dir` | `"ltr"` | The writing direction of this reply's text (§6.5) | `direction` |
+| `learned` | null | Only in a reply to an event that made the engine learn (§8.4): everything the session has learned now, to store. null: nothing new | none |
 
 With these fields the last reply **is** the engine's state: v1's second call per key is gone, and
 `state` only reads it again.
@@ -398,22 +402,23 @@ feature and the harness has it too; a reader takes a missing field, or any value
 
 ### 6.6 Replies to the session's events
 
-`settings`, `layout` and `dictionary` have no text field, so their replies have none of §6.1's
-fields but `ok` and `error`. They have their own:
+`settings`, `layout`, `dictionary` and `learned` have no text field, so their replies have none of
+§6.1's fields but `ok` and `error`. They have their own:
 
 | Field | In the reply to | Meaning |
 |---|---|---|
 | `settings` | `settings` | The `engine` part in effect |
 | `layouts` | `layout` | The session's layouts, stock and custom, in the shape of `P_describe.layouts`, with `stock` and `modified` as they are now |
 | `dictionary` | `dictionary` | The summary of what is loaded: `{"positive": n, "negative": n}` |
-| `problems` | all three | `[{path, code, message, level}]`: what was wrong, and where: `path` is into what the event carried (for `settings`, the `engine` part: `henkan.profiles[1].layouts[0]`) |
+| `learned` | `learned` | What the session has learned, in effect now (§8.4) |
+| `problems` | all four | `[{path, code, message, level}]`: what was wrong, and where: `path` is into what the event carried (for `settings`, the `engine` part: `henkan.profiles[1].layouts[0]`) |
 
 - A problem's `level` is `error` or `warning`. **An error-level problem changes nothing**: the reply
   is `ok: false` with `invalid`, and what was in effect stays in effect. A warning is taken, and
   noted.
 - **`dry: true`** only checks: the reply is what the event would have answered, and nothing changes.
 - **An event with nothing to change** (`{"type": "settings"}`, `{"type": "layout"}`,
-  `{"type": "dictionary"}`) re-reads: what is in effect, and the problems of the last change.
+  `{"type": "dictionary"}`, `{"type": "learned"}`) re-reads: what is in effect, and the problems of the last change.
 
 Problem codes: `bad-format` (not this format's name), `bad-value` (the wrong type or range),
 `unknown-field`, `unknown-layout`, `unknown-profile`, `unknown-action`, `unknown-option`,
@@ -451,8 +456,8 @@ Under v1's rules (§12.1), which stand:
   engine's problems (§6.6) and the harness's own for `keys`, each with its file and with `path` into
   that file (`{file, path, code, message, level}`; `file` is `settings.json`, `layouts/<name>.json`
   or `dictionary.json`).
-- A harness with [bada-tide](bada-tide-v1.md) adds `harness.tide`, the keyboards it links to
-  (bada-tide §8).
+- A harness with [bada-tide](bada-tide-v2.md) adds `harness.tide`, the keyboards it links to
+  (bada-tide §9).
 - The channel is the harness's, one the platform's scripting tools can read without a plugin; bada's
   are named in §12.
 
@@ -903,6 +908,7 @@ harnesses have no `apps` yet.
 |---|---|
 | `muhenkan.layout` | The muhenkan layout: a layout that types directly, stock or custom. Unset, as on a new install, the engine passes every key on and the OS types it |
 | `henkan.defaults` | What profiles share: `weights`, `script_forms`, `script_forms_layout`, `options`. A profile overrides it field by field |
+| `henkan.learn` | Learn the layouts' weights from the user's choices (§8.4). Default false |
 | `henkan.profiles[].id` | `[a-z0-9-]{1,32}`, unique, chosen by the user, never the name of a key. The key table, the state and `select` refer to a profile by it |
 | `.name` | What menus show |
 | `.layouts` | The candidates, by layout id, stock or custom, in order: earlier wins a tie. The `en-*` layouts may be candidates |
@@ -950,6 +956,46 @@ The first settings file has **no muhenkan layout and zero henkan profiles**.
 
 Nothing is carried over from bada ime: bada is a new input method beside it (§12), and never reads
 the old one's settings.
+
+### 8.4 Learning from choices
+
+**Off by default** (`henkan.learn`). When on, the engine moves each profile's layout weights a
+little towards what the user picks. **Only the weights**: learning never adds a word, never makes a
+word negative and never touches the dictionary. When off, nothing is learned, and nothing learned
+applies; what was learned is kept, and applies again when it is turned on.
+
+- **A choice** is a commit the user makes in henkan with a menu of rows from **two layouts or
+  more**: a key that commits what shows (Space, Enter, a character that ends the word, a key no
+  layout takes), and typing on after picking a row. `flush`, `select`, `reset` and a change of
+  the settings are no choice. A choice between rows of one layout says nothing, and neither does a
+  negative entry (a layout's forms).
+- **What it counts**, per profile and layout: `top`, the choices where the layout's reading was on
+  top, and `passed`, those of them where another layout's row was chosen; `below`, the choices where
+  its reading was shown below another layout's, and `chosen`, those where it was chosen. Backspace
+  as the next key after a choice of the top row, with nothing staged, counts half a `passed`.
+- **The weight**: up = (chosen + 5) / (below + 100), down = (passed + 5) / (top + 100), and the
+  learned weight is exp(0.035 × (logit up − logit down)), **between 0.9 and 1.1**. One choice
+  moves it about 1%. Every 400 choices in a profile, its counts halve.
+- **A weight the user set wins**: a layout with a weight in the profile or in `henkan.defaults`
+  (§8.1) has that weight; the learned one is for a layout with none.
+- **What is stored** is only those counts: no text, no keys, no times, no apps. A reply to the
+  event that learned has them all in `learned` (§6.1), and the harness writes them to
+  `learned.json` in the settings folder (§10.1); it gives them back to the session at its start
+  (§3.3), and with a `learned` event when the file changes. `{"type": "learned", "value": null}`
+  forgets everything.
+- **Several processes** (one session in each, as on Windows) each write all their counts; the last
+  write wins, and every process takes the file again when it changes. A choice made in between may
+  be lost: the counts only nudge.
+
+```json
+{"format": "bada-learned/1",
+ "profiles": {"work": {"choices": 12.5,
+                       "layouts": {"ko-2-set": {"top": 9, "passed": 1, "below": 3, "chosen": 2},
+                                   "en-qwerty": {"top": 3, "passed": 2, "below": 9, "chosen": 1}}}}}
+```
+
+Schema: [schemas/learned.schema.json](schemas/learned.schema.json). Counts are numbers, not
+integers (they halve). A profile or layout the settings no longer have is kept, and ignored.
 
 ## 9. Keys the harness decides
 
@@ -1165,8 +1211,9 @@ Every platform has the same folder (`~/Library/Application Support/bada`, `%APPD
 | `settings.json` | `bada-settings/2`: `engine`, `keys`, `harness` (§8, §9) |
 | `layouts/*.json` | The user's layouts: new ones, and changed copies of stock ones, which replace them (§7.6) |
 | `dictionary.json` | The user dictionary (§11) |
+| `learned.json` | What was learned from the user's choices, `bada-learned/1` (§8.4). Written by the harness; deleting it forgets |
 | `history/` | The last few `settings.json`, for undo |
-| `tide/*.json` | bada-tide translators the user turned on ([bada-tide v1](bada-tide-v1.md) §9) |
+| `tide/*.json` | bada-tide translators the user turned on ([bada-tide v2](bada-tide-v2.md) §11) |
 
 - **The running input method watches the folder and reloads.** The settings page and the command
   line write files (a temporary file, then a rename) and never talk to it directly. So an input
@@ -1202,6 +1249,7 @@ and writes the folder above, and installs releases. Everything the settings page
 | `bada keys list` \| `bind <key> <action>…` \| `unbind <key>` \| `available` | The key table (§9). `available` is what the harness detects now |
 | `bada layout list` \| `show <id>` \| `add <file>` \| `set <id> <path> <json>` \| `remove <id>` \| `reset <id>` \| `copy <id> <new-id>` \| `validate <file>` \| `missing <id>` | Layouts, stock and the user's. `reset` restores a stock layout. `missing` prints what a layout can't type on JIS, and its free slots (§7.4). A change to a stock layout is refused without `--modify-stock`, and the answer says why (§7.7); with it, and for any new id, the warning is in the output |
 | `bada dict show` \| `add <word>` \| `remove <word>` \| `import <file>` | The user dictionary |
+| `bada learned show` \| `forget` | What was learned from the user's choices (§8.4): the counts, and the weights they make. `forget` deletes `learned.json` |
 | `bada type --profile <id> "<keys>"` | Types on the engine with no text field and prints the result: a way to test a profile or a custom layout |
 | `bada state` | The published state (§6.7), read-only |
 | `bada schema [settings\|layout\|keys]` | The JSON Schemas |

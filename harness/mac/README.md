@@ -27,11 +27,11 @@ checks it.
 |---|---|
 | `Tests/KeyTableCases` | Every case and every sequence of [docs/cases/key-table.json](../../docs/cases/key-table.json) on `KeyTable` and `KeySequencer`, and that the three presets are the cases' own tables |
 | `Tests/Transcript` | [tools/conformance](../../tools/conformance)'s `bada.jsonl` and `any-engine.jsonl`, through the engine wrapper and the reply applier, on a text field in memory: the reply against `expect`, and the field against §6.3 |
-| `Tests/Unit` | The rest of the pure code: the description and the refusal of another `abi.major`, replies, applying one (panic, `ask`), `types`, the settings folder on a real session, the state, the onboarding's file, the folder watcher |
+| `Tests/Unit` | The rest of the pure code: the description and the refusal of another `abi.major`, replies, applying one (panic, `ask`), `types`, the settings folder on a real session (learned.json too), the state, the onboarding's file, the folder watcher; bada-tide's translators (major 1 and 2), its crypto against the published vectors and ikarosu's `tools/tide.py`, and the link (`TideLink`) against a keyboard in the test that answers as ikarosu's firmware does: sessions, foreign replies, replayed events, every slot, pairing, v2 to v1 |
 
 `Bada --check` (what `make check` runs) starts no input method: it prints the engine linked in, the
-settings folder as it would be read (`BADA_HOME` moves the folder) and the state as it would be
-published.
+settings folder as it would be read (`BADA_HOME` moves the folder), the shipped bada-tide
+translators it would offer now, and the state as it would be published.
 
 ## Install
 
@@ -76,16 +76,34 @@ folder it changes.
 
 ## bada-tide
 
-With a translator in the settings folder's `tide/` ([bada-tide](../../docs/bada-tide-v1.md) §9), the
+With a translator in the settings folder's `tide/` ([bada-tide](../../docs/bada-tide-v2.md) §11), the
 input method starts `Bada --tide-helper`, which holds the link: it opens the keyboard's interface
 (non-exclusively), keeps the lease and passes key events up a pipe; the input method tells it its
 mode, profile, Caps Lock and the keys to take. A helper because in the input method's own process
 (an NSApplication) macOS mostly doesn't deliver the keyboard's input reports, while sends go out. The
-helper exits when the input method does, and is started again if it stops; nothing is saved.
+helper exits when the input method does, and is started again if it stops.
+
+`Sources/Core/TideLink.swift` decides everything about one keyboard (sessions, the lease, retries,
+pairing); the helper only moves reports and runs the clock. Translators that match the same
+interface share one link, tried the highest tide major first: with `tide/ikarosu.json` and
+`tide/ikarosu-v1.json` both on, a keyboard on either firmware works.
+
+A tide-2 keyboard needs pairing: the input menu's **Pair Keyboard: …** (with the keyboard's USB name) opens a window that says to
+hold A S D F on the keyboard, and only then does the helper send `pair` (every 500 ms, for up to 60 s).
+The key goes in the login Keychain (service `com.teammirae.bada.tide`, account the translator's id),
+where only Bada's own signed program reads it without asking; a build signed by another identity, or
+ad hoc and rebuilt, asks once. **Forget Keyboard: …** deletes it. When every slot on the keyboard is
+used, the window offers **Erase All Pairings…** (A S D F again).
+
+The app ships the repository's [tide/](../../tide) translators, off. While a keyboard one of them
+matches is connected (read from the I/O Registry: nothing is sent to it) and the settings folder has
+no translator with its id, the input menu has **Turn On bada-tide for …**, which copies the
+keyboard's translators (both majors, for ikarosu) to the settings folder's `tide/` (bada-tide v2 §11).
 
 `BADA_HOME=<folder> build/Bada.app/Contents/MacOS/Bada --tide-probe` runs the helper from a terminal
-with its notes on stderr; a `{"state": {"mode": "henkan", "profile": 0, "caps": false, "take":
-["Lang1"]}}` line on stdin takes keys.
+with its notes on stderr. Lines on stdin drive it: `{"state": {"mode": "henkan", "profile": 0,
+"caps": false, "take": ["Lang1"]}}` takes keys, `{"pair": "ikarosu"}` pairs, `{"cancel": true}` stops
+pairing, `{"forget": "ikarosu"}` deletes the key. It talks to the keyboard: quit bada first.
 
 ## Permissions
 
@@ -116,7 +134,14 @@ folder and reloads; a file that can't be used changes nothing, and what was wron
 | `settings.json` | `bada-settings/2`. `engine` goes to the engine; `keys` is the key table; `harness["com.teammirae.bada.mac"]` is this harness's own |
 | `layouts/*.json` | Your layouts, each fed to the engine by itself |
 | `dictionary.json` | The user dictionary |
+| `learned.json` | Written by bada: what it learned from your choices (`bada-learned/1`, §8.4), with `engine.henkan.learn` on |
 | `state.json` | Written by bada: the published state (`bada-compatible-state/2`, §6.7). Also posted as the distributed notification `com.teammirae.inputmethod.Bada.state`, with the JSON as its object |
+
+With `engine.henkan.learn` on, a reply that learned has all the counts, and bada writes them to
+`learned.json` (a temporary file, then a rename), at most once a second and on quit. Not in a
+password field. It gives the file to the session at its start, and again when another program
+changes or deletes it; its own write is not sent back. The input menu's "Forget What bada Learned"
+deletes the file, and the session forgets.
 
 This harness's own settings:
 

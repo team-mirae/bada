@@ -37,6 +37,8 @@ SWIFTFLAGS := -O -swift-version 5 -import-objc-header $(HEADER)
 FRAMEWORKS := -framework Cocoa -framework InputMethodKit -framework Carbon -framework IOKit -framework CoreServices -framework WebKit
 # The settings page (settings/), and the command line that hosts it in the settings window.
 PAGE       := $(wildcard $(ROOT)/settings/src/*)
+# The bada-tide translators the app ships, off (bada-tide v2 §11).
+TIDE       := $(wildcard $(ROOT)/tide/*.json)
 TESTS      := $(BUILD)/test/key-table-cases $(BUILD)/test/transcript $(BUILD)/test/unit
 
 export MACOSX_DEPLOYMENT_TARGET := $(MIN_MACOS)
@@ -91,9 +93,10 @@ $(BUILD)/%.tiff: Resources/icons/%.png Resources/icons/%@2x.png
 
 # The code-signing identifier must equal the bundle id, or macOS refuses the input method's
 # connection and nothing types (the standard, §12).
-$(APP): $(BUILD)/Bada $(BUILD)/cli/bada $(ICONS) $(KEYLAYOUTS) $(BUILD)/Info.plist $(wildcard Resources/*.lproj/*) $(ROOT)/LICENSE $(DATA) $(PAGE)
+$(APP): $(BUILD)/Bada $(BUILD)/cli/bada $(ICONS) $(KEYLAYOUTS) $(BUILD)/Info.plist $(wildcard Resources/*.lproj/*) $(ROOT)/LICENSE $(DATA) $(PAGE) $(TIDE)
 	rm -rf $@
-	mkdir -p $@/Contents/MacOS $@/Contents/Helpers $@/Contents/Resources/data $@/Contents/Resources/settings
+	mkdir -p $@/Contents/MacOS $@/Contents/Helpers $@/Contents/Resources/data $@/Contents/Resources/settings $@/Contents/Resources/tide
+	cp $(TIDE) $@/Contents/Resources/tide/
 	cp $(DATA) $@/Contents/Resources/data/
 	cp $(PAGE) $@/Contents/Resources/settings/
 	cp $(BUILD)/Info.plist $@/Contents/Info.plist

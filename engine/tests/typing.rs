@@ -641,6 +641,59 @@ fn the_dictionary_is_the_sessions() {
     assert_eq!(session.event(json!({"type": "dictionary", "value": null})).dictionary.unwrap().positive, 0);
 }
 
+fn learning(on: bool) -> Session {
+    Session::with(json!({"muhenkan": {"layout": "en-qwerty"}, "henkan": {"learn": on,
+        "profiles": [{"id": "work", "name": "work", "layouts": ["ko-2-set", "en-qwerty"]}]}}))
+}
+
+#[test]
+fn choices_teach_the_weights_only_with_learning_on() {
+    let session = learning(true);
+    let field = session.field(Some("work"));
+    // Typing then committing the top row: an accept.
+    field.typed("gks");
+    let accept = field.key("Enter");
+    let counts = &accept.learned.expect("learned")["profiles"]["work"]["layouts"];
+    assert_eq!((counts["ko-2-set"]["top"].as_f64(), counts["en-qwerty"]["below"].as_f64()), (Some(1.0), Some(1.0)));
+    assert_eq!(counts["en-qwerty"]["chosen"].as_f64(), Some(0.0));
+    // Backspace right after it, with nothing staged: half a pass.
+    let back = field.key("Backspace");
+    assert_eq!(back.learned.unwrap()["profiles"]["work"]["layouts"]["ko-2-set"]["passed"].as_f64(), Some(0.5));
+    assert!(field.key("Backspace").learned.is_none(), "only the next key");
+    // A row of another layout picked, then typed past: a choice of it.
+    field.typed("gks");
+    field.action("menu.next");
+    let on = field.typed("r");
+    let counts = &on.learned.expect("learned")["profiles"]["work"]["layouts"];
+    assert_eq!(counts["en-qwerty"]["chosen"].as_f64(), Some(1.0));
+    assert_eq!(counts["ko-2-set"]["passed"].as_f64(), Some(1.5));
+    // A flush is no choice; a menu of one layout says nothing.
+    assert!(field.ok(json!({"type": "flush"})).learned.is_none());
+    let alone = Session::with(json!({"henkan": {"learn": true, "profiles": [{"id": "ko", "name": "ko", "layouts": ["ko-2-set"]}]}}));
+    let f = alone.field(Some("ko"));
+    f.typed("gks");
+    assert!(f.key("Enter").learned.is_none());
+    // Off: nothing learned.
+    let off = learning(false);
+    let f = off.field(Some("work"));
+    f.typed("gks");
+    assert!(f.key("Enter").learned.is_none());
+}
+
+#[test]
+fn what_was_learned_is_the_sessions() {
+    let session = learning(true);
+    let counts = json!({"format": "bada-learned/1", "profiles": {"work": {"choices": 3.0,
+        "layouts": {"en-qwerty": {"top": 0.0, "passed": 0.0, "below": 3.0, "chosen": 3.0}}}}});
+    let set = session.event(json!({"type": "learned", "value": counts}));
+    assert!(set.ok);
+    assert_eq!(set.learned.as_ref(), Some(&counts));
+    assert!(!session.event(json!({"type": "learned", "value": {"format": "bada-learned/1", "profiles": {}, "words": ["x"]}})).ok);
+    assert_eq!(session.event(json!({"type": "learned"})).learned, Some(counts), "a bad one changes nothing");
+    let forgot = session.event(json!({"type": "learned", "value": null}));
+    assert_eq!(forgot.learned, Some(json!({"format": "bada-learned/1", "profiles": {}})));
+}
+
 #[test]
 fn describe_lists_the_stock_eleven() {
     let text = unsafe { CStr::from_ptr(abi::describe()) }.to_str().unwrap();
@@ -648,7 +701,7 @@ fn describe_lists_the_stock_eleven() {
     assert_eq!(d["engine"]["id"], "com.teammirae.bada");
     assert_eq!(d["engine"]["version"], include_str!("../../VERSION").trim());
     assert_eq!(d["layouts"].as_array().unwrap().len(), 11);
-    assert_eq!(d["events"].as_array().unwrap().len(), 11);
+    assert_eq!(d["events"].as_array().unwrap().len(), 12);
     assert!(d["settings"]["schema"]["properties"]["henkan"].is_object());
     let kana = d["layouts"].as_array().unwrap().iter().find(|l| l["id"] == "ja-kana").unwrap();
     assert_eq!(

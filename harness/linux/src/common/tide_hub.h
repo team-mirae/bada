@@ -1,6 +1,8 @@
-// bada-tide's device side on Linux (docs/bada-tide-v1.md): the keyboards the settings folder's
-// `tide/*.json` match, found through /sys/class/hidraw and opened as /dev/hidrawN, each with its
-// lease (src/core/tide.h decides everything; this is the devices, the clock and the programs).
+// bada-tide's device side on Linux (docs/bada-tide-v2.md): the keyboards the settings folder's
+// `tide/*.json` match, found through /sys/class/hidraw and opened as /dev/hidrawN, each with one
+// link for every translator that matches it (src/core/tide.h decides everything; this is the
+// devices, the clock, the programs, the pairing keys (src/common/tide_keys.h) and the randomness,
+// from getrandom(2)).
 //
 // It runs in the frontend's own process (Fcitx5, or ibus-engine-bada): on Linux one process holds
 // every text field, so the link needs no helper. The frontend adds fd() to its event loop, calls
@@ -8,8 +10,11 @@
 // hands it each key bada takes.
 //
 // hidraw is opened non-exclusively: other programs still reach the keyboard. Reads never block; a
-// send goes on the device's own thread, so a keyboard that doesn't take it holds up nothing (§6: a
+// send goes on the device's own thread, so a keyboard that doesn't take it holds up nothing (§8: a
 // renewal that can't go now goes at the next one).
+//
+// Pairing (§3) runs only on the user's action, from the frontend's menu: Pair, UnpairAll, Forget.
+// What the user must do, and how it ended, comes back as `pairing` messages in plain words.
 #pragma once
 
 #include <cstdint>
@@ -36,8 +41,14 @@ public:
         std::function<void(const std::string&)> log;
         // A key bada takes: its press, or the release of a press that ran.
         std::function<void(const tide::Link::Key&)> key;
-        // The status (Status()) changed.
+        // The status (Status()) changed, or what Keyboards() lists.
         std::function<void()> changed;
+        // A pairing's message for the user: what to do now (`done` false), or how it ended.
+        std::function<void(const std::string& message, bool done)> pairing;
+        // Where the pairing keys are kept. Empty: tide::KeysDir().
+        std::filesystem::path keys_dir;
+        // Secure randomness. Unset: getrandom(2).
+        tide::Random random;
     };
     explicit TideHub(Options options);
     ~TideHub();
@@ -47,12 +58,30 @@ public:
     // Readable when the hub has something to do: a report, a tick.
     int fd() const { return epoll_; }
     void Dispatch();
-    // The harness's state (bada-tide §2). A change is sent at once (§3).
+    // The harness's state (bada-tide §2). A change is sent at once (§5).
     void SetHost(const tide::Host& host);
     // The settings folder changed: the translators are read again.
     void Reload();
-    // bada-tide's status for the published state (§8): {"links": [...], "problems": [...]}.
+    // bada-tide's status for the published state (§9): {"links": [...], "problems": [...]}.
     std::string Status() const { return status_; }
+
+    // A keyboard model that can be paired (a major-2 translator in the settings folder), for the
+    // frontend's menu.
+    struct Keyboard {
+        std::string translator, name;
+        bool connected = false;  // a keyboard of it is linked: Pair and UnpairAll can go
+        bool paired = false;     // bada has its key: Forget can go
+        bool busy = false;       // a pairing, or a forget's unpair, runs on it
+        bool operator==(const Keyboard& o) const {
+            return translator == o.translator && name == o.name && connected == o.connected && paired == o.paired &&
+                   busy == o.busy;
+        }
+    };
+    std::vector<Keyboard> Keyboards() const;
+    // §3, on the user's action only. Each says how it went through `pairing`.
+    void Pair(const std::string& translator);
+    void UnpairAll(const std::string& translator);
+    void Forget(const std::string& translator);
 
 private:
     struct Device;
@@ -60,6 +89,7 @@ private:
         std::string file, path, code, message;
     };
     void Log(const std::string& line) const;
+    std::string KeyboardName(const std::string& translator) const;
     bool LoadTranslators();
     void Scan();
     void Close(Device& d);
@@ -69,6 +99,12 @@ private:
     void Send(Device& d, std::vector<std::uint8_t> report);
     void ArmTimer();
     void PublishStatus();
+    void StartPair(const std::string& translator, bool erase);
+    void Finished(Device& d, const tide::Link::PairResult& result);
+    void Forgotten(const tide::Link::Forgotten& forgotten);
+    void LoadKeys(tide::Link& link);
+    void Say(const std::string& message, bool done) const;
+    const tide::Translator* Pairable(const std::string& translator) const;
     std::set<std::string> RunningPrograms() const;
     std::uint64_t Now() const;
 
@@ -84,6 +120,9 @@ private:
     std::string status_ = R"({"links":[],"problems":[]})";
     // Problems with a device that isn't linked (no permission), by its node, logged once.
     std::set<std::string> unopened_;
+    std::vector<Keyboard> keyboards_;  // as last told the frontend
+    std::set<std::string> stored_;      // the translators bada has a key for
+    std::filesystem::path keys_dir_;
 };
 
 }  // namespace bada

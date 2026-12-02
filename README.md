@@ -38,7 +38,7 @@ The web harness is a page: `node harness/web/build.mjs` builds it ([harness/web]
 | [harness/](harness/) | The four harnesses: [mac](harness/mac/), [windows](harness/windows/), [linux](harness/linux/), [web](harness/web/) |
 | [settings/](settings/) | The settings page: one page for every platform, with the interface a host gives it |
 | [cli/](cli/) | `bada`, the command line: the settings page's host on macOS, Windows and Linux |
-| [tools/](tools/) | The validator, the conformance runner, and the script that draws the layouts page |
+| [tools/](tools/) | The validator, the conformance runner, the key models' trainer, and the script that draws the layouts page |
 
 ## Checking
 

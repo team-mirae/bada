@@ -51,8 +51,8 @@ function historyName(name) {
 export async function mount(root, host, options = {}) {
   root.classList.add("bada-settings");
   const c = {
-    info: { platform: "web", harness: "", version: "", folder: "", embedded: false }, describe: {}, stock: [], files: { settings: null, dictionary: null, layouts: [], history: [] },
-    state: null, file: M.fresh(), problems: [], saved: true, saving: false, dirty: false, lost: null, unreadable: false, layouts: [], dict: { positive: [], negative: [], rest: {} }, dictBad: false,
+    info: { platform: "web", harness: "", version: "", folder: "", embedded: false }, describe: {}, stock: [], files: { settings: null, dictionary: null, learned: null, layouts: [], history: [] },
+    state: null, file: M.fresh(), problems: [], saved: true, saving: false, dirty: false, lost: null, unreadable: false, layouts: [], dict: { positive: [], negative: [], rest: {} }, dictBad: false, learned: null,
   };
   const ui = { tab: "Profiles", profile: "@muhenkan", layout: null, query: "", json: false, editKey: null, recording: false, draft: null, checked: null, confirm: null, note: "", copyId: null };
 
@@ -85,6 +85,7 @@ export async function mount(root, host, options = {}) {
     const d = M.readDictionary(files.dictionary?.text);
     c.dictBad = d == null;
     c.dict = d ?? { positive: [], negative: [], rest: {} };
+    c.learned = M.readLearned(files.learned?.text);
   }
   async function reload() {
     const [info, describe, stock, files, state] = await Promise.all([host.info(), host.describe(), host.stock(), host.files(), host.state()].map(p => call(() => p)));
@@ -225,6 +226,7 @@ export async function mount(root, host, options = {}) {
         candidates.length ? candidates : hint("No layout yet: nothing is typed in this profile."),
         row(select([["", "Add a layout…"], ...rest.map(l => [l.id, `${l.name}  (${l.id})`])], "", v => { if (v) change(() => { p.layouts.push(v); }); }, { "aria-label": "Add a layout" }),
           hint("Earlier wins a tie. × is the weight: 1 as it is, 0 to 10."))),
+      learningCard(p),
       card("Forms below the top entry", "entries −1, −2, …",
         check("Show a layout's forms as negative entries: the previous entry from the top goes down into them", p.script_forms,
           v => change(() => { if (v) p.script_forms = true; else { delete p.script_forms; delete p.script_forms_layout; } }), !from.length && !p.script_forms),
@@ -255,6 +257,32 @@ export async function mount(root, host, options = {}) {
       card("Keys that go here", "from the Keys tab",
         bound.length ? bound.map(b => row(keyCaps(b.on), h("span", { class: "muted" }, M.says(b, c.file, c.layouts)))) : hint("No key goes to this profile by name. The first profile and the cycle can still reach it."),
         row(h("button", { onclick: () => show(() => { ui.tab = "Keys"; }) }, "Edit in Keys"))));
+  }
+
+  /** Learning from choices (§8.4): one setting for every profile, and what this one has learned. */
+  function learningCard(p) {
+    const on = c.file.engine.henkan.learn === true;
+    const learned = M.learnedIn(c.learned, p.id);
+    const shown = p.layouts.filter(id => id in learned.weights);
+    const forget = async () => {
+      const r = await call(() => host.remove("learned.json"));
+      ui.confirm = null;
+      if (r?.ok) take(r.files);
+      draw();
+    };
+    return card("Learning", "for every profile",
+      check("Learn from my choices", on, v => change(f => { if (v) f.engine.henkan.learn = true; else delete f.engine.henkan.learn; })),
+      hint("When you pick a reading from a layout other than the top one, bada moves that layout's weight a little, at most 10% either way. ",
+        "It learns weights only, never words, and keeps only counts, on this device. A weight you set above wins over a learned one."),
+      shown.length ? h("div", { class: "stack tight" },
+        h("span", { class: on ? "" : "muted" }, `Learned in this profile, from ${Math.round(learned.choices)} choice${Math.round(learned.choices) === 1 ? "" : "s"}${on ? "" : " (not in use while learning is off)"}:`),
+        shown.map(id => row(h("span", {}, layoutName(id)), grow(),
+          p.weights?.[id] != null ? h("span", { class: "muted" }, `×${p.weights[id]} (yours)`) : pill(`×${learned.weights[id].toFixed(3)}`, on ? "on" : "")))) : null,
+      c.files.learned ? row(grow(),
+        ui.confirm === "learned" ? [h("span", { class: "muted" }, "Forget everything learned, in every profile?"), h("button", { class: "danger", onclick: forget }, "Forget"),
+          h("button", { onclick: () => show(() => { ui.confirm = null; }) }, "Keep")]
+          : h("button", { class: "danger", onclick: () => show(() => { ui.confirm = "learned"; }) }, "Forget what bada learned…"))
+        : hint("Nothing learned yet."));
   }
 
   // ---------- Keys ----------
@@ -462,6 +490,7 @@ export async function mount(root, host, options = {}) {
       ["settings.json", `${M.FORMAT}: the engine's part, the keys, and each harness's own`, f.settings ? when(f.settings.modified) : "not written yet"],
       ...(f.layouts ?? []).map(l => [`layouts/${l.id}.json`, `${M.LAYOUT_FORMAT}: a layout of yours`, when(l.modified)]),
       ["dictionary.json", f.dictionary ? `${M.DICTIONARY_FORMAT} 1: ${c.dict.positive.length} positive, ${c.dict.negative.length} negative` : "no dictionary yet", f.dictionary ? when(f.dictionary.modified) : ""],
+      ["learned.json", f.learned ? `${M.LEARNED_FORMAT}: what was learned from your choices (Profiles tab forgets it)` : "nothing learned yet", f.learned ? when(f.learned.modified) : ""],
     ];
     const text = M.print(c.file);
     const exportIt = () => { const a = h("a", { href: URL.createObjectURL(new Blob([text], { type: "application/json" })), download: "bada-settings.json" }); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };

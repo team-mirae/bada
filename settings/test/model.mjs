@@ -147,5 +147,22 @@ test("the dictionary's file", () => {
   for (const k of Object.keys(was)) assert.deepEqual(again[k], was[k], `${k} is kept`);
 });
 
+test("what was learned is read, and makes the engine's weights", () => {
+  assert.equal(M.readLearned(null), null);
+  assert.equal(M.readLearned("{"), null);
+  assert.equal(M.readLearned('{"format": "something-else", "profiles": {}}'), null);
+  // The standard's example (§8.4), with the weights bada learned show prints for it.
+  const text = '{"format": "bada-learned/1", "profiles": {"work": {"choices": 12.5, "layouts": {"ko-2-set": {"top": 9, "passed": 1, "below": 3, "chosen": 2}, "en-qwerty": {"top": 3, "passed": 2, "below": 9, "chosen": 1}}}}}';
+  const work = M.learnedIn(M.readLearned(text), "work");
+  assert.equal(work.choices, 12.5);
+  assert.ok(Math.abs(work.weights["ko-2-set"] - 1.0078895615380612) < 1e-12, work.weights["ko-2-set"]);
+  assert.ok(Math.abs(work.weights["en-qwerty"] - 0.9921721964001478) < 1e-12, work.weights["en-qwerty"]);
+  assert.deepEqual(M.learnedIn(M.readLearned(text), "other"), { choices: 0, weights: {} });
+  assert.equal(M.learnedWeight(undefined), 1);
+  // The bounds hold however many choices.
+  assert.equal(M.learnedWeight({ below: 1e6, chosen: 1e6 }), 1.1);
+  assert.equal(M.learnedWeight({ top: 1e6, passed: 1e6 }), 0.9);
+});
+
 console.log(failed ? `FAIL model: ${passed} passed, ${failed} failed` : `ok   model: ${passed} passed, 0 failed`);
 process.exit(failed ? 1 : 0);

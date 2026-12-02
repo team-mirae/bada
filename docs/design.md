@@ -311,8 +311,9 @@ bada roman (15), as `ko-bada-roman` (owner, 2026-11-24), and with it what it use
 English–Korean dictionary (`en-ko/`: common words, the brands of 200 countries, their order), the
 romaji shortcuts (`ja-shortcuts.tsv`), the jamo model that picks among unknown readings
 (`ko-jamo-4gram.bin`) and its key model. Its spellings came from Korean Roman (18), which is
-dropped: they are in bada roman's own file now. The key models of the other layouts that stay are
-kept; `en-qwerty-us`, Dvorak and Colemak need theirs built by the same script.
+dropped: they are in bada roman's own file now. The key models are built again by bada's own
+`tools/keymodel`, from bada ime's lists, typed on the stock files: one for each typing layout,
+`en-qwerty-us`, Dvorak and Colemak included.
 
 **Left out**: `ko-3-set-unshifted` (세벌식 순아래; owner, 2026-11-24). It was worked out from
 libhangul's keyboard file, which is LGPL-2.1, and this repository is MIT. A user can still add a
@@ -859,6 +860,8 @@ Settled by the owner, 2026-11-24:
 | ⇧Tab as the toggle | While no menu is open, ⇧Tab goes between muhenkan and henkan in the web harness, which has it built in for keyboards with no language key. Every other harness has it as a binding the user writes (`["menu.prev", "mode.toggle"]`), and no preset binds ⇧Tab (owner, 2026-11-26) |
 | The settings page's host | `bada settings`, the command line, on macOS, Windows and Linux: it serves the page on `127.0.0.1` and reads and writes the folder. The Mac shows it in a window of Bada.app; Windows and Linux in the browser, with no WebView2 program. On the web the harness is the host (owner, 2026-11-26; §9.1) |
 | A key every layout types alike | The key models don't see a key that types the same text in each layout they compare, in whatever width, unless no other key is staged. A number before a word no longer counts for English: `2022년`, `３月` (owner, 2026-11-26; the standard's §7.7) |
+| Key models of different orders | Each stock layout's key model has the order and backoff that read its held-out items best: 6 keys for English and kana, 7 for romaji, 4 for Korean, whose held-out words are words never seen and fit a long history worse. The file names each model by its layout's id. 16 MB, against bada ime's 3.6 MB of 4-grams; whole words read as the wrong language 15–31% less often for English, bada roman and romaji (owner, 2026-12-01; `tools/keymodel`) |
+| Learning from choices | Opt-in (`henkan.learn`, off by default), as JIS Moonshot's was: each profile's layout weights move towards what the user picks between rows of different layouts, within 0.9–1.1, and a weight the user set wins. Only the weights: never a word, positive or negative. Stored as counts only, in `learned.json` (owner, 2026-12-01; the standard's §8.4) |
 | The layout editor | A page of the web harness, `layout.html`: one `bada-layout/3` file edited field by field, from a stock layout, a saved one or a JSON file. Its fields are drawn from the layout schema, which describes every field, so the schema is the editor's only list. Every control names the JSON pointer it edits, and `window.badaLayoutEditor` does the same for a program (owner, 2026-11-26) |
 | Pairs of language keys | Two language keys held together (`KanaMode+Lang1`, `Convert+Lang1`, …) are a binding of their own, for any action; unbound by default (§8.2) |
 | ¥ in the Korean layouts | `ko-2-set` and `ko-bada-roman` type ₩ on the ¥ key (owner, 2026-11-24); ⇧¥ stays `\|` |

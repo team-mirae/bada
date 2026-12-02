@@ -159,6 +159,8 @@ private:
     void TideKey(const tide::ipc::KeyEvent& key);
     void SendTideHost(bool force);
     void TideStatusChanged();
+    // The user's pairing commands, from the input menu, to the helper (bada-tide §3).
+    void SendTideCommand(tide::ipc::Command command, const std::string& translator);
     static LRESULT CALLBACK TideWindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 
     void InitMenu(ITfMenu* menu);
@@ -189,6 +191,8 @@ private:
     LangBarButton* lang_bar_ = nullptr;
     std::vector<FieldEntry> fields_;
     std::vector<std::string> menu_profiles_;  // the profiles the input menu listed, by id
+    // The bada-tide commands the input menu listed: what each does, for which translator.
+    std::vector<std::pair<tide::ipc::Command, std::string>> menu_tide_;
     // The last key-down and key-up tested: TSF asks about a key before it hands it over, and the
     // harness runs once for both.
     struct Tested {

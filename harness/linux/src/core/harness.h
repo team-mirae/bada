@@ -58,7 +58,7 @@ public:
         StateSink* sink = nullptr;
         // One line for the log. Never typed text.
         std::function<void(const std::string&)> log;
-        // bada-tide's status (docs/bada-tide-v1.md §8), as src/common/tide_hub.h has it: JSON
+        // bada-tide's status (docs/bada-tide-v2.md §9), as src/common/tide_hub.h has it: JSON
         // {"links": [...], "problems": [...]}. Unset: the harness has no tide.
         std::function<std::string()> tide;
     };
@@ -107,6 +107,8 @@ private:
     // After a reload: a profile that is gone can't stay selected.
     void Validate();
     void Onboard();
+    // A reply to a text field's event that learned (§8.4): its counts go to learned.json.
+    void Learned(const Reply& reply);
     const Profile* Find(const std::string& id) const;
 
     Options options_;

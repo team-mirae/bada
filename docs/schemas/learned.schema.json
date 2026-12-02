@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "learned.schema.json",
+  "title": "bada-learned/1: what was learned from the user's choices",
+  "description": "learned.json in the settings folder, and the learned event's value (the standard, §8.4). Only counts: no text, no keys, no times, no apps.",
+  "type": "object",
+  "properties": {
+    "format": {
+      "const": "bada-learned/1"
+    },
+    "profiles": {
+      "description": "By profile id.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "choices": {
+            "description": "Choices counted in this profile since its counts last halved.",
+            "type": "number",
+            "minimum": 0
+          },
+          "layouts": {
+            "description": "By layout id.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "top": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "Choices where its reading was on top."
+                },
+                "passed": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "Of those, the ones where another layout's row was chosen (Backspace right after counts half)."
+                },
+                "below": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "Choices where its reading was shown below another layout's."
+                },
+                "chosen": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "Of those, the ones where it was chosen."
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "format",
+    "profiles"
+  ],
+  "additionalProperties": false
+}

@@ -2,7 +2,7 @@
   "abi": {
     "name": "bada-compatible",
     "major": 2,
-    "minor": 0
+    "minor": 1
   },
   "engine": {
     "id": "com.teammirae.bada",
@@ -24,7 +24,8 @@
     "state",
     "settings",
     "layout",
-    "dictionary"
+    "dictionary",
+    "learned"
   ],
   "features": [
     "segments",

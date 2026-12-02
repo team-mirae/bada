@@ -32,7 +32,7 @@ pub use reply::{
 /// The standard's name and version, as `P_describe` reports them (§1).
 pub const ABI_NAME: &str = "bada-compatible";
 pub const MAJOR: u32 = 2;
-pub const MINOR: u32 = 0;
+pub const MINOR: u32 = 1;
 
 /// The file formats' names.
 pub const SETTINGS_FORMAT: &str = "bada-settings/2";
@@ -102,7 +102,7 @@ pub trait Engine: Sized + Send + 'static {
     fn data(buffers: &[Buffer<'_>]) -> Option<Self::Data>;
 
     /// `P_session_new`: a session with the engine's defaults. The layer then feeds it the
-    /// harness's layouts, settings and dictionary through the three methods below.
+    /// harness's layouts, settings, dictionary and what was learned through the methods below.
     fn session(data: Option<Arc<Self::Data>>, harness: &Harness) -> Self::Session;
 
     /// A `settings` event. Only called when `describe().events` lists it; likewise the next two.
@@ -119,6 +119,12 @@ pub trait Engine: Sized + Send + 'static {
 
     /// A `dictionary` event.
     fn dictionary(session: &Self::Session, change: Change) -> SessionReply {
+        let _ = (session, change);
+        SessionReply::default()
+    }
+
+    /// A `learned` event (§8.4).
+    fn learned(session: &Self::Session, change: Change) -> SessionReply {
         let _ = (session, change);
         SessionReply::default()
     }

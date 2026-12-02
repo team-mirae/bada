@@ -16,6 +16,7 @@ namespace {
 
 constexpr const char* kSettingsFile = "settings.json";
 constexpr const char* kDictionaryFile = "dictionary.json";
+constexpr const char* kLearnedFile = "learned.json";
 constexpr const char* kLayoutsDir = "layouts";
 constexpr const char* kSettingsFormat = "bada-settings/2";
 
@@ -139,7 +140,8 @@ bool SettingsFolder::Changed() {
             } else if (e->wd == wd_layouts_) {
                 ours |= name.empty() || EndsWith(name, ".json");
             } else {
-                ours |= name.empty() || name == kSettingsFile || name == kDictionaryFile || name == kLayoutsDir;
+                ours |= name.empty() || name == kSettingsFile || name == kDictionaryFile || name == kLearnedFile ||
+                        name == kLayoutsDir;
             }
             at += static_cast<ssize_t>(sizeof(inotify_event) + e->len);
         }
@@ -151,17 +153,20 @@ std::vector<Problem> SettingsFolder::problems() const {
     std::vector<Problem> all = settings_problems_;
     for (const auto& [name, file] : layouts_) all.insert(all.end(), file.problems.begin(), file.problems.end());
     all.insert(all.end(), dictionary_problems_.begin(), dictionary_problems_.end());
+    all.insert(all.end(), learned_problems_.begin(), learned_problems_.end());
     return all;
 }
 
 bool SettingsFolder::Reload(EngineSession& session) {
-    // Custom layouts first: the settings may name them. Then the settings, then the dictionary.
+    // Custom layouts first: the settings may name them. Then the settings, the dictionary, and
+    // what was learned (§3.3's order).
     const bool layouts = ReloadLayouts(session);
     const bool settings = ReloadSettings(session, layouts);
     const bool dictionary = ReloadDictionary(session);
+    const bool learned = ReloadLearned(session);
     read_ = true;
     Watch();
-    return layouts || settings || dictionary;
+    return layouts || settings || dictionary || learned;
 }
 
 bool SettingsFolder::ReloadLayouts(EngineSession& session) {
@@ -395,6 +400,66 @@ bool SettingsFolder::ReloadDictionary(EngineSession& session) {
     const json::Value reply = Send(session, e);
     TakeProblems(reply, kDictionaryFile, "", &dictionary_problems_);
     if (reply.GetBool("ok", false)) dictionary_loaded_ = true;
+    return true;
+}
+
+bool SettingsFolder::ReloadLearned(EngineSession& session) {
+    const fs::path path = dir_ / kLearnedFile;
+    const Stamp stamp = StampOf(path);
+    if (read_ && stamp == learned_stamp_) return false;
+    learned_stamp_ = stamp;
+    const bool had_problems = !learned_problems_.empty();
+    learned_problems_.clear();
+    json::Value e = Event("learned");
+    if (!stamp.exists) {
+        learned_written_.clear();
+        if (!learned_loaded_) return had_problems;
+        // The file is gone: everything learned is forgotten (§10.1).
+        e.Set("value", json::Null());
+        Send(session, e);
+        learned_loaded_ = false;
+        return true;
+    }
+    std::string text;
+    const bool read = ReadFile(path, &text);
+    // The file this process wrote: the engine has it already.
+    if (read && !learned_written_.empty() && text == learned_written_) return had_problems;
+    auto value = read ? json::Parse(text) : std::nullopt;
+    if (!value || !value->IsObject()) {
+        learned_problems_.push_back(Error(kLearnedFile, "", "bad-json", "not a JSON object"));
+        return true;
+    }
+    e.Set("value", std::move(*value));
+    const json::Value reply = Send(session, e);
+    TakeProblems(reply, kLearnedFile, "", &learned_problems_);
+    if (reply.GetBool("ok", false)) learned_loaded_ = true;
+    return true;
+}
+
+bool SettingsFolder::WriteLearned(const json::Value& learned) {
+    const std::string text = json::Write(learned) + "\n";
+    std::error_code ec;
+    fs::create_directories(dir_, ec);
+    const fs::path path = dir_ / kLearnedFile;
+    // A name the watch ignores, of this process's own.
+    const fs::path tmp = dir_ / ("." + std::string(kLearnedFile) + "." + std::to_string(::getpid()) + ".tmp");
+    bool ok;
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << text;
+        out.flush();
+        ok = static_cast<bool>(out);
+    }
+    if (ok) fs::rename(tmp, path, ec);
+    if (!ok || ec) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    learned_written_ = text;
+    learned_stamp_ = StampOf(path);
+    learned_loaded_ = true;
+    // The file is the engine's own counts now: what was wrong with the one before is gone.
+    learned_problems_.clear();
     return true;
 }
 

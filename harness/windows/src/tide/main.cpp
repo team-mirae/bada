@@ -1,9 +1,12 @@
-// bada-tide.exe: bada-tide's device side on Windows (docs/bada-tide-v1.md). One per logon session.
+// bada-tide.exe: bada-tide's device side on Windows (docs/bada-tide-v2.md). One per logon session.
 // It reads the settings folder's `tide/*.json`, finds the keyboards they match by their USB
-// descriptors, holds each lease (`hello` after every connect, then `state` every third of the
-// lease and at once on every change), and hands each key bada takes to the text service of the
-// thread that has the keyboard focus. Everything it decides is src/core/tide.h; this is the
-// devices, the clock and the messages (src/core/tide_ipc.h).
+// descriptors, holds each link (major 1: `hello`, then `state` every third of the lease and at once
+// on every change; major 2: a session first, `hello` and `auth`, with the pairing key), and hands
+// each key bada takes to the text service of the thread that has the keyboard focus. It pairs a
+// keyboard, and erases its pairings, when the user asks in the input menu, and shows the prompt
+// and the outcome in a window of its own. Everything it decides is src/core/tide.h; this is the
+// devices, the clock, the keys kept, the randomness, the window and the messages
+// (src/core/tide_ipc.h).
 //
 // A separate process, as on macOS: the text service lives in every app, and one keyboard has one
 // link. The text service starts it (TextService::EnsureTideHelper) while the folder has a
@@ -12,11 +15,17 @@
 // The keyboard is opened non-exclusively (FILE_SHARE_READ | FILE_SHARE_WRITE), so other programs
 // (PFU's tool, a status script) still reach it. A send waits at most 250 ms.
 //
+// A pairing key (bada-tide §3) is kept in %LOCALAPPDATA%\bada\tide-keys\<translator id>.bin: the
+// slot byte and the 32 bytes of K, encrypted with DPAPI for the user (CryptProtectData). Forget
+// deletes the file. Randomness is BCryptGenRandom's.
+//
 //   bada-tide.exe             runs until the folder has no translator
 //   bada-tide.exe --verbose   the same, and says what happens on stderr
 #include <windows.h>
 
+#include <bcrypt.h>
 #include <dbt.h>
+#include <dpapi.h>
 #include <hidsdi.h>
 #include <setupapi.h>
 #include <tlhelp32.h>
@@ -26,6 +35,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cwctype>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -42,6 +52,7 @@
 #include "json.h"
 #include "state_block.h"
 #include "tide.h"
+#include "tide_crypto.h"
 #include "tide_ipc.h"
 
 namespace fs = std::filesystem;
@@ -54,6 +65,8 @@ constexpr UINT_PTR kTimer = 1;
 constexpr UINT kTickMs = 250;
 constexpr UINT WM_TIDE_REPORT = WM_APP + 1;  // lParam: Report*, from a reader thread
 constexpr UINT WM_TIDE_GONE = WM_APP + 2;    // wParam: the device's serial
+constexpr UINT WM_TIDE_COMMAND = WM_APP + 3; // the commands in g_commands
+constexpr wchar_t kPairingClass[] = L"com.teammirae.bada.tide.pairing";
 constexpr wchar_t kStateMapping[] = L"Local\\com.teammirae.bada.state.v2.{5B6D78A1-D25C-40FC-B4FF-4AA02120BD84}";
 constexpr wchar_t kStateMessage[] = L"com.teammirae.bada.state";
 // What marks a key the text service injected itself (src/tip/guids.h): the helper's own
@@ -63,6 +76,14 @@ bool g_verbose = false;
 fs::path g_log_file;
 HWND g_window = nullptr;
 UINT g_host_message = 0, g_key_message = 0, g_ask_message = 0, g_status_message = 0, g_state_message = 0;
+
+std::wstring Wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
 
 std::string Utf8(const std::wstring& s) {
     if (s.empty()) return {};
@@ -137,6 +158,96 @@ void FindLog(const fs::path& settings) {
     CoTaskMemFree(local);
 }
 
+// --- randomness and the keys kept
+
+// The platform's secure random source (bada-tide §3). If it fails, nothing goes on: the helper
+// stops, and a text service starts it again later.
+void SecureRandom(std::uint8_t* out, size_t size) {
+    if (BCryptGenRandom(nullptr, out, static_cast<ULONG>(size), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        Note("no random numbers: stopping");
+        ExitProcess(1);
+    }
+}
+
+fs::path KeyDir() {
+    PWSTR local = nullptr;
+    fs::path dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr, &local)) && local) {
+        dir = fs::path(local) / L"bada" / L"tide-keys";
+    }
+    CoTaskMemFree(local);
+    return dir;
+}
+
+// The file of a translator's key. The id is a slug (Translator::Parse checks), so it is a file name.
+fs::path KeyFile(const std::string& id) {
+    const fs::path dir = KeyDir();
+    return dir.empty() ? dir : dir / (Wide(id) + L".bin");
+}
+
+std::optional<Pairing> LoadKey(const std::string& id) {
+    const fs::path file = KeyFile(id);
+    if (file.empty()) return std::nullopt;
+    std::string sealed = ReadFile(file);
+    if (sealed.empty()) return std::nullopt;
+    DATA_BLOB in = {static_cast<DWORD>(sealed.size()), reinterpret_cast<BYTE*>(sealed.data())};
+    DATA_BLOB out = {};
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+        Note("%s: the kept key can't be read (%lu)", id.c_str(), GetLastError());
+        return std::nullopt;
+    }
+    std::optional<Pairing> p;
+    if (out.cbData == 33) {
+        p.emplace();
+        p->slot = out.pbData[0];
+        std::copy_n(out.pbData + 1, 32, p->key.begin());
+    }
+    SecureZeroMemory(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return p;
+}
+
+bool SaveKey(const std::string& id, const Pairing& p) {
+    const fs::path file = KeyFile(id);
+    if (file.empty()) return false;
+    std::error_code ec;
+    fs::create_directories(file.parent_path(), ec);
+    BYTE plain[33];
+    plain[0] = static_cast<BYTE>(p.slot);
+    std::copy(p.key.begin(), p.key.end(), plain + 1);
+    DATA_BLOB in = {sizeof(plain), plain};
+    DATA_BLOB out = {};
+    const BOOL sealed =
+        CryptProtectData(&in, L"bada-tide key", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out);
+    SecureZeroMemory(plain, sizeof(plain));
+    if (!sealed) {
+        Note("%s: the key can't be sealed (%lu)", id.c_str(), GetLastError());
+        return false;
+    }
+    // A temporary file, then a rename: a file is never half written.
+    fs::path temp = file;
+    temp += L".tmp";
+    bool ok = false;
+    {
+        std::ofstream f(temp, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(out.pbData), static_cast<std::streamsize>(out.cbData));
+        ok = f.good();
+    }
+    LocalFree(out.pbData);
+    ok = ok && MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+    if (!ok) {
+        fs::remove(temp, ec);
+        Note("%s: the key can't be written", id.c_str());
+    }
+    return ok;
+}
+
+void ForgetKey(const std::string& id) {
+    const fs::path file = KeyFile(id);
+    std::error_code ec;
+    if (!file.empty()) fs::remove(file, ec);
+}
+
 // --- translators
 
 struct Problem {
@@ -145,6 +256,7 @@ struct Problem {
 
 std::vector<Translator> g_translators;
 std::vector<Problem> g_problems;
+std::map<std::string, Pairing> g_keys;  // the keys kept, of the major-2 translators in the folder
 
 bool HasTranslators(const fs::path& dir) {
     std::error_code ec;
@@ -172,7 +284,7 @@ bool LoadTranslators(const fs::path& dir) {
         if (!t) {
             if (denied) {
                 problems.push_back({file, why + ".send", "denied",
-                                    "the " + why + " template begins like a request bada-tide never sends (§7)"});
+                                    "the " + why + " template begins like a request bada-tide never sends (§10)"});
             } else {
                 problems.push_back({file, "", "bad-value", why});
             }
@@ -194,6 +306,14 @@ bool LoadTranslators(const fs::path& dir) {
     last = key;
     g_translators = std::move(found);
     g_problems = std::move(problems);
+    // The keys of the major-2 translators: a translator removed keeps its file until Forget (§11).
+    if (changed) {
+        g_keys.clear();
+        for (const Translator& t : g_translators) {
+            if (t.major != 2) continue;
+            if (std::optional<Pairing> p = LoadKey(t.id)) g_keys[t.id] = *p;
+        }
+    }
     return changed;
 }
 
@@ -210,6 +330,7 @@ struct Device {
     HANDLE handle = INVALID_HANDLE_VALUE;
     HANDLE stop = nullptr;
     size_t in_length = 0, out_length = 0;  // with the report id byte
+    std::string product;                    // the keyboard's USB product name, UTF-8; may be empty
     std::unique_ptr<Link> link;
     std::thread reader;
     // A taken key whose press went to this window: its release goes there too.
@@ -263,7 +384,7 @@ void CloseAll() {
     g_devices.clear();
 }
 
-// Sends one report: never longer than 250 ms (bada-tide §6: a send that can't go now goes at the
+// Sends one report: never longer than 250 ms (bada-tide §8: a send that can't go now goes at the
 // next renewal).
 bool Send(Device& d, const std::vector<std::uint8_t>& report) {
     std::vector<std::uint8_t> out(d.out_length, 0);
@@ -290,6 +411,7 @@ bool Send(Device& d, const std::vector<std::uint8_t>& report) {
 struct Info {
     int vendor = 0, product = 0, version = 0, usage_page = 0, usage = 0;
     size_t in_length = 0, out_length = 0;
+    std::wstring product_name;  // the keyboard's USB product name ("HHKB-Hybrid"), if it has one
 };
 
 std::optional<Info> Describe(const std::wstring& path) {
@@ -302,6 +424,8 @@ std::optional<Info> Describe(const std::wstring& path) {
     const bool ok = HidD_GetAttributes(h, &attributes) && HidD_GetPreparsedData(h, &preparsed) &&
                     HidP_GetCaps(preparsed, &caps) == HIDP_STATUS_SUCCESS;
     if (preparsed) HidD_FreePreparsedData(preparsed);
+    wchar_t product[127] = {};  // USB string descriptors hold at most 126 characters
+    if (ok && HidD_GetProductString(h, product, sizeof(product) - sizeof(wchar_t))) info.product_name = product;
     CloseHandle(h);
     if (!ok) return std::nullopt;
     info.vendor = attributes.VendorID;
@@ -342,7 +466,7 @@ void PublishStatus();
 void Scan() {
     const std::vector<std::wstring> paths = HidPaths();
     bool changed = false;
-    // Gone: a keyboard that comes back is a new one (bada-tide §3).
+    // Gone: a keyboard that comes back is a new one (bada-tide §5).
     for (auto it = g_devices.begin(); it != g_devices.end();) {
         if (std::find(paths.begin(), paths.end(), (*it)->path) == paths.end()) {
             Note("%s: keyboard gone", (*it)->link->translator().id.c_str());
@@ -357,6 +481,8 @@ void Scan() {
         if (std::any_of(g_devices.begin(), g_devices.end(), [&](const auto& d) { return d->path == path; })) continue;
         const std::optional<Info> info = Describe(path);
         if (!info) continue;
+        // Every translator that matches the interface: one link tries them in turn (bada-tide §5).
+        std::vector<Translator> group;
         for (const Translator& t : g_translators) {
             const Translator::Match& m = t.match;
             if (info->vendor != m.vendor_id || info->product != m.product_id || info->usage_page != m.usage_page ||
@@ -368,26 +494,33 @@ void Scan() {
                 info->out_length != static_cast<size_t>(m.report_size) + 1) {
                 continue;
             }
-            const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                         nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-            if (h == INVALID_HANDLE_VALUE) {
-                Note("%s: couldn't open the keyboard (%lu)", t.id.c_str(), GetLastError());
-                break;
-            }
-            auto d = std::make_unique<Device>();
-            d->serial = g_next_serial++;
-            d->path = path;
-            d->handle = h;
-            d->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            d->in_length = info->in_length;
-            d->out_length = info->out_length;
-            d->link = std::make_unique<Link>(t);
-            d->reader = std::thread(ReadLoop, d.get());
-            Note("%s: keyboard connected (%04x:%04x rev %04x)", t.id.c_str(), info->vendor, info->product, info->version);
-            g_devices.push_back(std::move(d));
-            changed = true;
-            break;
+            group.push_back(t);
         }
+        if (group.empty()) continue;
+        const std::string id = group.front().id;
+        const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            Note("%s: couldn't open the keyboard (%lu)", id.c_str(), GetLastError());
+            continue;
+        }
+        auto d = std::make_unique<Device>();
+        d->serial = g_next_serial++;
+        d->path = path;
+        d->handle = h;
+        d->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        d->in_length = info->in_length;
+        d->out_length = info->out_length;
+        d->product = Utf8(info->product_name);
+        d->link = std::make_unique<Link>(std::move(group), SecureRandom);
+        for (const Translator& t : d->link->translators()) {
+            if (const auto k = g_keys.find(t.id); k != g_keys.end()) d->link->SetPairing(t.id, k->second);
+        }
+        d->reader = std::thread(ReadLoop, d.get());
+        Note("%s: keyboard connected (%04x:%04x rev %04x, %zu translator(s))", id.c_str(), info->vendor, info->product,
+             info->version, d->link->translators().size());
+        g_devices.push_back(std::move(d));
+        changed = true;
     }
     if (changed) PublishStatus();
 }
@@ -498,8 +631,29 @@ void PublishStatus() {
         item.Set("message", json::Str(p.message)).Set("level", json::Str("error"));
         problems.Push(std::move(item));
     }
+    // What the input menu offers (bada-tide §3): each major-2 translator in the folder.
+    json::Value pairing = json::Array();
+    for (const Translator& t : g_translators) {
+        if (t.major != 2) continue;
+        bool connected = false, busy = false;
+        // The menu names the keyboard by its USB product name: the translator's name is too long
+        // for a menu item. Without a connected keyboard that has one, the translator's id.
+        std::string name;
+        for (const auto& d : g_devices) {
+            for (const Translator& o : d->link->translators()) {
+                if (o.id != t.id) continue;
+                connected = true;
+                if (name.empty()) name = d->product;
+                busy = busy || d->link->Busy();
+            }
+        }
+        json::Value item = json::Object();
+        item.Set("id", json::Str(t.id)).Set("name", json::Str(name.empty() ? t.id : name)).Set("connected", json::Bool(connected));
+        item.Set("paired", json::Bool(g_keys.count(t.id) != 0)).Set("busy", json::Bool(busy));
+        pairing.Push(std::move(item));
+    }
     json::Value status = json::Object();
-    status.Set("links", std::move(links)).Set("problems", std::move(problems));
+    status.Set("links", std::move(links)).Set("problems", std::move(problems)).Set("pairing", std::move(pairing));
     const std::string text = json::Write(status);
     if (text == g_last_status) return;
     g_last_status = text;
@@ -515,6 +669,216 @@ void PublishStatus() {
     }
     Note("status: %s", summary.empty() ? "no keyboard" : summary.c_str());
     if (HWND w = ThreadWindow(g_focus_thread)) PostMessageW(w, g_status_message, 0, 0);
+}
+
+// --- pairing (bada-tide §3)
+
+// The window that says what to do and how it ended: one at a time.
+struct PairingUi {
+    HWND window = nullptr, text = nullptr, button = nullptr;
+    HFONT font = nullptr;
+    std::uint64_t serial = 0;  // the keyboard's device
+    std::string translator, name;
+    bool erase = false;
+    bool done = false;
+};
+PairingUi g_ui;
+
+Device* FindDevice(std::uint64_t serial) {
+    for (auto& d : g_devices) {
+        if (d->serial == serial) return d.get();
+    }
+    return nullptr;
+}
+
+void SetUiText(const std::wstring& text, bool done) {
+    if (!g_ui.window) return;
+    SetWindowTextW(g_ui.text, text.c_str());
+    if (done) {
+        g_ui.done = true;
+        SetWindowTextW(g_ui.button, L"Close");
+    }
+}
+
+void EndUi(const std::wstring& text) { SetUiText(text, true); }
+
+LRESULT CALLBACK PairingProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    switch (message) {
+        case WM_COMMAND:
+            if (LOWORD(wparam) == IDCANCEL || LOWORD(wparam) == IDOK) DestroyWindow(window);
+            return 0;
+        case WM_CLOSE:
+            DestroyWindow(window);
+            return 0;
+        case WM_DESTROY:
+            // Cancel: the request stops going out; what the keyboard stored by then stays (§3).
+            if (!g_ui.done) {
+                if (Device* d = FindDevice(g_ui.serial)) {
+                    d->link->Cancel();
+                    d->link->TakeOutcome();
+                    Note("%s: %s cancelled", g_ui.translator.c_str(), g_ui.erase ? "erasing" : "pairing");
+                }
+            }
+            if (g_ui.font) DeleteObject(g_ui.font);
+            g_ui = PairingUi{};
+            PublishStatus();
+            return 0;
+        case WM_CTLCOLORSTATIC:
+            SetBkMode(reinterpret_cast<HDC>(wparam), TRANSPARENT);
+            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+// A plain window, in the middle of the screen, above the others: the prompt, and Cancel.
+bool OpenUi(const std::wstring& title, const std::wstring& text) {
+    static const bool registered = [] {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = PairingProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+        wc.lpszClassName = kPairingClass;
+        return RegisterClassW(&wc) != 0;
+    }();
+    if (!registered) return false;
+    const int width = 480, height = 240;
+    RECT work = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT frame = {0, 0, width, height};
+    AdjustWindowRectEx(&frame, style, FALSE, WS_EX_DLGMODALFRAME);
+    const int w = frame.right - frame.left, h = frame.bottom - frame.top;
+    g_ui.window = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, kPairingClass, title.c_str(), style,
+                                  work.left + (work.right - work.left - w) / 2, work.top + (work.bottom - work.top - h) / 2,
+                                  w, h, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_ui.window) return false;
+    NONCLIENTMETRICSW metrics = {sizeof(metrics)};
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0)) {
+        g_ui.font = CreateFontIndirectW(&metrics.lfMessageFont);
+    }
+    g_ui.text = CreateWindowExW(0, L"STATIC", text.c_str(), WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, 20, 20,
+                                width - 40, height - 80, g_ui.window, nullptr, GetModuleHandleW(nullptr), nullptr);
+    g_ui.button = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                  width - 120, height - 48, 100, 28, g_ui.window,
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), GetModuleHandleW(nullptr), nullptr);
+    if (g_ui.font) {
+        SendMessageW(g_ui.text, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui.font), FALSE);
+        SendMessageW(g_ui.button, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui.font), FALSE);
+    }
+    ShowWindow(g_ui.window, SW_SHOWNORMAL);
+    SetForegroundWindow(g_ui.window);
+    SetFocus(g_ui.button);
+    return true;
+}
+
+// What the user does, before anything is sent (§3, step 2).
+std::wstring Prompt(const Translator& t, bool erase) {
+    std::wstring text = erase ? L"Erasing every pairing on " + Wide(t.name) +
+                                    L". Every computer paired with it, this one too, has to pair again."
+                              : L"Pairing with " + Wide(t.name) + L".";
+    text += L"\r\n\r\nHold A S D F (and nothing else) on the keyboard for 2 seconds.";
+    if (!t.pairing.empty()) text += L"\r\n\r\nThe keyboard's confirmation: " + Wide(t.pairing) + L".";
+    return text;
+}
+
+std::wstring OutcomeText(const Link::Outcome& o) {
+    using Kind = Link::Outcome::Kind;
+    switch (o.kind) {
+        case Kind::kPaired:
+            return L"Paired: the keyboard keeps bada's key in slot " + std::to_wstring(o.slot) +
+                   L". bada links to it by itself from now on.";
+        case Kind::kErased:
+            return L"Every pairing on the keyboard is erased. Pair it again to use it with bada.";
+        case Kind::kTimeout:
+            return o.erase ? L"Not confirmed within 60 seconds. Nothing was erased."
+                           : L"Not confirmed within 60 seconds. Nothing was stored.";
+        case Kind::kFull:
+            return L"Every slot on the keyboard is used: Erase All Pairings frees them.";
+        case Kind::kBlocked:
+            return L"Blocked: the keyboard refuses tide now (another program used its channel, or the keyboard is in "
+                   L"a mode where tide is off). Try again in a moment.";
+        case Kind::kConflict:
+            return Wide(o.detail) + L" is running and uses the same channel. Quit it, then try again.";
+        case Kind::kCancelled:
+            return L"Cancelled.";
+        case Kind::kOther:
+            break;
+    }
+    return L"The keyboard refused it (" + Wide(o.detail) + L").";
+}
+
+// The keys a link found or dropped, kept or deleted, and the other keyboards of the same
+// translator told (a key is for a model, not one keyboard: §3).
+void AfterLink(Device& d) {
+    for (const Link::KeyChange& change : d.link->TakeKeyChanges()) {
+        if (change.pairing) {
+            SaveKey(change.translator, *change.pairing);
+            g_keys[change.translator] = *change.pairing;
+        } else {
+            ForgetKey(change.translator);
+            g_keys.erase(change.translator);
+        }
+        for (auto& other : g_devices) {
+            if (other.get() != &d) other->link->SetPairing(change.translator, change.pairing);
+        }
+    }
+    if (std::optional<Link::Outcome> o = d.link->TakeOutcome()) {
+        Note("%s: %s", o->translator.c_str(), Utf8(OutcomeText(*o)).c_str());
+        if (g_ui.window && g_ui.serial == d.serial && o->kind != Link::Outcome::Kind::kCancelled) EndUi(OutcomeText(*o));
+    }
+}
+
+std::deque<std::pair<ipc::Command, std::string>> g_commands;  // from WM_COPYDATA, to run
+
+// A command of the user's from the input menu (src/core/tide_ipc.h), for a major-2 translator in
+// the folder (no other id names a file).
+void RunCommand(ipc::Command command, const std::string& id) {
+    if (std::none_of(g_translators.begin(), g_translators.end(),
+                     [&](const Translator& t) { return t.id == id && t.major == 2; })) {
+        Note("a command for %s, which is no major-2 translator in the folder", id.c_str());
+        return;
+    }
+    if (command == ipc::Command::kForget) {
+        // §3: bada's key goes; a connected keyboard that can frees its slot first (unpair), and the
+        // link drops the key when that ends. Otherwise the keyboard keeps the slot until Erase all
+        // pairings.
+        ForgetKey(id);
+        g_keys.erase(id);
+        const std::uint64_t now = GetTickCount64();
+        bool freeing = false;
+        for (auto& d : g_devices) freeing = d->link->Forget(id, now) || freeing;
+        Note("%s: the key is forgotten%s", id.c_str(), freeing ? "; freeing its slot on the keyboard" : "");
+        PublishStatus();
+        return;
+    }
+    // One at a time: one that runs comes to the front; one that ended makes way.
+    if (g_ui.window && !g_ui.done) {
+        SetForegroundWindow(g_ui.window);
+        return;
+    }
+    if (g_ui.window) DestroyWindow(g_ui.window);
+    const bool erase = command == ipc::Command::kUnpairAll;
+    for (auto& d : g_devices) {
+        for (const Translator& t : d->link->translators()) {
+            if (t.id != id || t.major != 2) continue;
+            const std::uint64_t now = GetTickCount64();
+            if (!(erase ? d->link->UnpairAll(id, now) : d->link->Pair(id, now))) return;
+            g_ui.serial = d->serial;
+            g_ui.translator = id;
+            g_ui.name = t.name;
+            g_ui.erase = erase;
+            if (!OpenUi(erase ? L"bada: Erase All Pairings" : L"bada: Pair Keyboard", Prompt(t, erase))) {
+                d->link->Cancel();
+                d->link->TakeOutcome();
+                g_ui = PairingUi{};
+                return;
+            }
+            Note("%s: %s", id.c_str(), erase ? "erasing every pairing" : "pairing");
+            return;
+        }
+    }
+    Note("%s: no keyboard connected for the command", id.c_str());
 }
 
 // --- the clock
@@ -534,19 +898,23 @@ std::set<std::string> RunningPrograms() {
 fs::path g_tide_dir;
 
 // Four times a second, after every report and every change: conflicts, hellos, renewals. The
-// running programs are read every tick, so before every hello too (bada-tide §5).
+// running programs are read every tick, so before every hello too (bada-tide §7).
 void Tick() {
+    // The keyboard of the open pairing window is gone.
+    if (g_ui.window && !g_ui.done && !FindDevice(g_ui.serial)) EndUi(L"The keyboard was disconnected.");
     if (g_devices.empty()) return;
     const Host host = CurrentHost();
     const std::set<std::string> running = RunningPrograms();
     const std::uint64_t now = GetTickCount64();
     for (auto& d : g_devices) {
         Link& link = *d->link;
-        if (std::optional<std::vector<std::uint8_t>> r = link.Tick(now, link.translator().Running(running), host)) {
+        // The conflicts of every translator of the link: they are the same keyboard's.
+        if (std::optional<std::vector<std::uint8_t>> r = link.Tick(now, link.Conflicting(running), host)) {
             if (!Send(*d, *r)) link.SendFailed();
         }
         const std::string note = link.TakeNote();
         if (!note.empty()) Note("%s: %s", link.translator().id.c_str(), note.c_str());
+        AfterLink(*d);
     }
     PublishStatus();
 }
@@ -570,7 +938,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         const auto it = g_hosts.find(thread);
         if (it == g_hosts.end() || !(it->second == host)) {
             g_hosts[thread] = host;
-            Tick();  // renew at once with the new state (bada-tide §3)
+            Tick();  // renew at once with the new state (bada-tide §5)
         }
         return 0;
     }
@@ -579,6 +947,24 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         return 0;
     }
     switch (message) {
+        case WM_COPYDATA: {
+            // A command from a text service's input menu. It runs after this returns, so the
+            // sender doesn't wait for the window.
+            const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+            const std::optional<ipc::Command> command = data ? ipc::UnpackCommand(data->dwData) : std::nullopt;
+            if (!command || !data->lpData || data->cbData == 0 || data->cbData > 128) return FALSE;
+            g_commands.push_back({*command, std::string(static_cast<const char*>(data->lpData), data->cbData)});
+            PostMessageW(window, WM_TIDE_COMMAND, 0, 0);
+            return TRUE;
+        }
+        case WM_TIDE_COMMAND:
+            while (!g_commands.empty()) {
+                const auto [command, id] = g_commands.front();
+                g_commands.pop_front();
+                RunCommand(command, id);
+            }
+            Tick();  // the first request goes now
+            return 0;
         case WM_TIMER: {
             Tick();
             static ULONGLONG checked = 0;
@@ -685,6 +1071,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        // The pairing window takes Tab, Enter and Esc as a dialog does.
+        if (g_ui.window && IsDialogMessageW(g_ui.window, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

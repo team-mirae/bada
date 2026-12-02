@@ -1,7 +1,7 @@
 // The settings file (the standard, §8, §9, §10.1): one bada-settings/2 object, kept in the
 // browser's local storage and moved to the other harnesses as a file. Its `engine` part goes to
 // the engine, `keys` is the key table (keytable.js), and `harness["com.teammirae.bada.web"]` is
-// this page's own. The user's layouts and dictionary are kept beside it.
+// this page's own. The user's layouts and dictionary, and what was learned, are kept beside it.
 // No DOM here: the storage is passed in (localStorage on the page, a Map in the tests).
 
 import { check as checkKeys } from "./keytable.js";
@@ -14,6 +14,7 @@ export const STORE = {
   settings: "bada.settings",       // the settings file, as text
   layouts: "bada.layouts",         // the user's layouts: {id: bada-layout/3 object}
   dictionary: "bada.dictionary",   // the user dictionary: a bada-dictionary object, as text
+  learned: "bada.learned",         // what was learned from the user's choices: bada-learned/1, as text (§8.4)
   last: "bada.web.last",           // the mode and profile when the page was last used
   seen: "bada.web.seen",           // the preset of the language keys the page has seen
 };

@@ -1,12 +1,12 @@
 import Foundation
 
-// The settings folder (the standard, §10.1): settings.json, layouts/*.json and dictionary.json, read
-// and fed to the session. A file that can't be used changes nothing: what was in effect stays in
+// The settings folder (the standard, §10.1): settings.json, layouts/*.json, dictionary.json and
+// learned.json, read and fed to the session. A file that can't be used changes nothing: what was in effect stays in
 // effect, and the problems are kept for the published state (§6.7).
 
 /// What was wrong with a file of the settings folder.
 struct Problem: Equatable {
-    /// The file, from the folder: `settings.json`, `layouts/mine.json`, `dictionary.json`.
+    /// The file, from the folder: `settings.json`, `layouts/mine.json`, `dictionary.json`, `learned.json`.
     var file: String
     /// Where in the file (`engine.henkan.profiles[1].layouts[0]`); "" for the whole file.
     var path: String
@@ -117,8 +117,11 @@ final class SettingsStore {
     /// What the user dictionary holds: `{"positive": n, "negative": n}`.
     private(set) var dictionary: [String: Int] = [:]
 
-    /// The bytes last read of each file, by its path from the folder.
+    /// The bytes last read of each file, by its path from the folder. For learned.json, also the
+    /// bytes last written: the watcher's news of our own write is not sent back.
     private var seen: [String: Data] = [:]
+    /// What the session learned (§8.4), not yet written to learned.json.
+    private(set) var unwrittenLearned: Data?
     /// The id each layout file fed.
     private var fed: [String: String] = [:]
     private var found: [String: [Problem]] = [:]
@@ -134,7 +137,8 @@ final class SettingsStore {
         table.bindings = KeyTable.preset(autoPreset)
     }
 
-    /// What was wrong with the files last read, in the order they are fed: layouts, settings, dictionary.
+    /// What was wrong with the files last read, in the order they are fed: layouts, settings,
+    /// dictionary, learned.
     var problems: [Problem] {
         let files = found.keys.sorted { a, b in
             func rank(_ file: String) -> Int { file.hasPrefix("layouts/") ? 0 : file == "settings.json" ? 1 : 2 }
@@ -164,6 +168,11 @@ final class SettingsStore {
         if !loaded || dictionary != seen["dictionary.json"] {
             seen["dictionary.json"] = dictionary
             apply(dictionary: dictionary)
+        }
+        let learned = read("learned.json")
+        if !loaded || learned != seen["learned.json"] {
+            seen["learned.json"] = learned
+            apply(learned: learned)
         }
         if !loaded || layoutsChanged {
             layouts = (session.send(["type": "layout"]).json["layouts"] as? [[String: Any]] ?? []).compactMap(LayoutInfo.init)
@@ -319,6 +328,33 @@ final class SettingsStore {
         }
     }
 
+    /// The bytes of learned.json as last read or written.
+    fileprivate var seenLearned: Data? {
+        get { seen["learned.json"] }
+        set { seen["learned.json"] = newValue }
+    }
+
+    private func apply(learned data: Data?) {
+        let file = "learned.json"
+        // Another program wrote it, or it was deleted: it wins over counts not yet written.
+        unwrittenLearned = nil
+        var value: Any = NSNull()   // no file: nothing learned
+        if let data {
+            guard let object = JSON.object(data) else {
+                found[file] = [Problem(file: file, path: "", code: "bad-json", message: "the file isn't a JSON object", level: "error")]
+                return
+            }
+            value = object
+        }
+        let reply = session.send(["type": "learned", "value": value])
+        var problems = reply.problems.map { problem(file, $0, prefix: "") }
+        if !reply.ok && !problems.contains(where: \.isError) {
+            problems.append(Problem(file: file, path: reply.error?.path ?? "", code: reply.error?.code ?? "invalid",
+                                    message: reply.error?.message ?? "what was learned was refused", level: "error"))
+        }
+        found[file] = problems.isEmpty ? nil : problems
+    }
+
     // MARK: dictionary.json
 
     private func apply(dictionary data: Data?) {
@@ -339,6 +375,39 @@ final class SettingsStore {
         }
         if reply.ok { dictionary = reply.json["dictionary"] as? [String: Int] ?? [:] }
         found[file] = problems.isEmpty ? nil : problems
+    }
+}
+
+extension SettingsStore {
+    // MARK: learned.json (§8.4)
+
+    var learnedURL: URL { folder.appendingPathComponent("learned.json") }
+
+    /// A reply to a text field's event: if it learned, its counts are kept to be written. Returns
+    /// whether there is something to write.
+    @discardableResult
+    func take(learned reply: Reply) -> Bool {
+        guard let value = reply.json["learned"] as? [String: Any], let text = JSON.text(value, pretty: true) else {
+            return unwrittenLearned != nil
+        }
+        unwrittenLearned = Data((text + "\n").utf8)
+        return true
+    }
+
+    /// Writes what was learned and not yet written: a temporary file, then a rename.
+    func writeLearned() throws {
+        guard let data = unwrittenLearned else { return }
+        unwrittenLearned = nil
+        guard data != seenLearned else { return }
+        try AtomicFile.write(data, to: learnedURL)
+        seenLearned = data
+    }
+
+    /// Deletes learned.json, and the session forgets everything it learned.
+    func forgetLearned() {
+        unwrittenLearned = nil
+        try? FileManager.default.removeItem(at: learnedURL)
+        reload()
     }
 }
 
