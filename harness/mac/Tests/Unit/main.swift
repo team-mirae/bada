@@ -991,6 +991,24 @@ do {
     t = 0
     tideRun(mute, kb5, from: &t, for: 10, answer: false)
     check(mute.phase == .silent && kb5.sent.count == 5, "tide link: no answer: five hellos, then silent (\(kb5.sent.count))")
+    // bada-tide v2 §11: a shipped translator is offered while its keyboard is connected and it isn't on.
+    let shipped = try! TideTranslator(json: tideFile("tide/ikarosu-v1.json"))
+    let shipped2 = try! TideTranslator(json: tideFile("tide/ikarosu.json"))
+    let hhkb = TideDevice(vendorID: shipped.match.vendorID, productID: shipped.match.productID, usagePage: shipped.match.usagePage, usage: shipped.match.usage, version: 1)
+    let keys = TideDevice(vendorID: shipped.match.vendorID, productID: shipped.match.productID, usagePage: 1, usage: 6, version: 1)
+    let offered = { (s: [TideTranslator], on: Set<String>, c: [TideDevice]) in TideTranslator.offers(shipped: s, on: on, connected: c).map { $0.map(\.id) } }
+    check(offered([shipped], [], [keys, hhkb]) == [["ikarosu-v1"]], "tide: a shipped translator is offered when its interface is connected")
+    check(offered([shipped], [], [keys]).isEmpty, "tide: the keyboard's other interfaces don't match")
+    check(offered([shipped], ["ikarosu-v1"], [hhkb]).isEmpty, "tide: one already on isn't offered")
+    check(offered([shipped, shipped2], [], [hhkb, hhkb]) == [["ikarosu", "ikarosu-v1"]], "tide: one keyboard, both majors: one offer, the highest major first")
+    check(offered([shipped, shipped2], ["ikarosu"], [hhkb]) == [["ikarosu-v1"]], "tide: with one major on, the other is still offered")
+    var bounded = shipped
+    bounded.match.versionMin = 2
+    check(offered([bounded], [], [hhkb]).isEmpty, "tide: a version out of the match's bounds isn't offered")
+    // The repository's tide/ is what the app ships: each one reads.
+    let shippedFolder = tideRoot.appendingPathComponent("tide")
+    let shippedFiles = ((try? FileManager.default.contentsOfDirectory(at: shippedFolder, includingPropertiesForKeys: nil)) ?? []).filter { $0.pathExtension == "json" }
+    check(!shippedFiles.isEmpty && shippedFiles.allSatisfy { (try? TideTranslator(json: Data(contentsOf: $0))) != nil }, "tide: every translator in tide/ reads (\(shippedFiles.count))")
 }
 
 // MARK: harness settings: apps (issue #11)

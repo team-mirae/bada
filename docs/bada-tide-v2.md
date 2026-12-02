@@ -349,5 +349,13 @@ Like the rest of the state, it is read-only and never saved.
 - **The keyboard's project** publishes its translator: ikarosu's is in its repository. bada's
   repository holds translators for keyboards it supports itself, in `tide/`, each pinned to a firmware
   version.
+- **In the harness**: a harness may ship translators, bada's those of its `tide/`. One is offered,
+  never used: while a connected keyboard matches its `match` (§8) and the settings folder has no
+  translator with its id, the harness offers to turn it on. The translators for one keyboard are one
+  offer, so a keyboard on either major works (§5). Turning it on copies each file to the settings
+  folder's `tide/<id>.json`, and from there it is like any other. A keyboard with the same ids that
+  runs other firmware matches too: it doesn't answer `hello`, and the link waits (§5).
+- A harness sends nothing to a keyboard to find out whether to offer a translator: it reads only
+  what the platform lists about the connected devices.
 - A translator that doesn't validate is not used, and the harness lists it in `harness.problems`
   (file `tide/<id>.json`).

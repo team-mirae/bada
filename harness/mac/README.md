@@ -30,8 +30,8 @@ checks it.
 | `Tests/Unit` | The rest of the pure code: the description and the refusal of another `abi.major`, replies, applying one (panic, `ask`), `types`, the settings folder on a real session (learned.json too), the state, the onboarding's file, the folder watcher; bada-tide's translators (major 1 and 2), its crypto against the published vectors and ikarosu's `tools/tide.py`, and the link (`TideLink`) against a keyboard in the test that answers as ikarosu's firmware does: sessions, foreign replies, replayed events, every slot, pairing, v2 to v1 |
 
 `Bada --check` (what `make check` runs) starts no input method: it prints the engine linked in, the
-settings folder as it would be read (`BADA_HOME` moves the folder) and the state as it would be
-published.
+settings folder as it would be read (`BADA_HOME` moves the folder), the shipped bada-tide
+translators it would offer now, and the state as it would be published.
 
 ## Install
 
@@ -94,6 +94,11 @@ The key goes in the login Keychain (service `com.teammirae.bada.tide`, account t
 where only Bada's own signed program reads it without asking; a build signed by another identity, or
 ad hoc and rebuilt, asks once. **Forget Keyboard: …** deletes it. When every slot on the keyboard is
 used, the window offers **Erase All Pairings…** (A S D F again).
+
+The app ships the repository's [tide/](../../tide) translators, off. While a keyboard one of them
+matches is connected (read from the I/O Registry: nothing is sent to it) and the settings folder has
+no translator with its id, the input menu has **Turn On bada-tide for …**, which copies the
+keyboard's translators (both majors, for ikarosu) to the settings folder's `tide/` (bada-tide v2 §11).
 
 `BADA_HOME=<folder> build/Bada.app/Contents/MacOS/Bada --tide-probe` runs the helper from a terminal
 with its notes on stderr. Lines on stdin drive it: `{"state": {"mode": "henkan", "profile": 0,

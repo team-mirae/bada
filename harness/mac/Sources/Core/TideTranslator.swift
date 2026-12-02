@@ -399,3 +399,32 @@ extension Mods {
         for (name, mod) in Mods.named where names.contains(name) { insert(mod) }
     }
 }
+
+// MARK: Shipped translators (bada-tide v2 §11)
+
+/// What the platform lists about one connected HID interface: no report is read or sent.
+struct TideDevice: Equatable {
+    var vendorID, productID, usagePage, usage, version: Int
+}
+
+extension TideTranslator.Match {
+    /// Whether a connected interface is the one this match names (its version within the bounds).
+    func matches(_ d: TideDevice) -> Bool {
+        d.vendorID == vendorID && d.productID == productID && d.usagePage == usagePage && d.usage == usage
+            && versionMin.map { d.version >= $0 } ?? true && versionMax.map { d.version <= $0 } ?? true
+    }
+}
+
+extension TideTranslator {
+    /// The shipped translators to offer (bada-tide v2 §11), one group for each connected keyboard:
+    /// those that match it and that the settings folder has no translator with the id of, the
+    /// highest major first. Turning a keyboard on turns on its whole group.
+    static func offers(shipped: [TideTranslator], on ids: Set<String>, connected: [TideDevice]) -> [[TideTranslator]] {
+        var groups: [[TideTranslator]] = []
+        for d in connected {
+            let group = shipped.filter { !ids.contains($0.id) && $0.match.matches(d) }.sorted { $0.major > $1.major }
+            if !group.isEmpty && !groups.contains(where: { $0.map(\.id) == group.map(\.id) }) { groups.append(group) }
+        }
+        return groups
+    }
+}

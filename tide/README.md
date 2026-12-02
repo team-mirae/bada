@@ -1,7 +1,9 @@
 # bada-tide translators
 
 Translators ([bada-tide](../docs/bada-tide-v2.md) §8) for keyboards bada supports itself, each pinned to
-the firmware it was written for. Copy one to the settings folder's `tide/` to turn it on.
+the firmware it was written for. The Mac app ships them, off: when a keyboard one matches is
+connected, it offers to turn it on, which copies it to the settings folder's `tide/` (§11).
+Copying one there by hand turns it on too.
 
 | File | Keyboard | Firmware |
 |---|---|---|

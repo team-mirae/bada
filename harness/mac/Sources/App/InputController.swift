@@ -341,6 +341,12 @@ final class BadaInputController: IMKInputController, TextTarget {
         if FileManager.default.fileExists(atPath: Bada.folder.appendingPathComponent("learned.json").path) {
             menu.addItem(NSMenuItem(title: "Forget What bada Learned", action: #selector(forgetLearned(_:)), keyEquivalent: ""))
         }
+        // bada-tide v2 §11: the translators the app ships, for a keyboard connected now.
+        for group in TideOffer.offers {
+            let item = NSMenuItem(title: "Turn On bada-tide for \(group[0].name)", action: #selector(turnOnTide(_:)), keyEquivalent: "")
+            item.representedObject = group.map(\.id)
+            menu.addItem(item)
+        }
         if !AXIsProcessTrusted() || !HIDKeys.isAllowed {
             menu.addItem(NSMenuItem(title: "Allow Language Keys Everywhere…", action: #selector(allowKeys(_:)), keyEquivalent: ""))
         }
@@ -392,6 +398,11 @@ final class BadaInputController: IMKInputController, TextTarget {
     /// Deletes learned.json: the layouts' weights are as the settings give them again (§8.4).
     @objc func forgetLearned(_ sender: Any?) {
         Bada.forgetLearned()
+    }
+
+    @objc func turnOnTide(_ sender: Any?) {
+        guard let ids = item(sender)?.representedObject as? [String] else { return }
+        TideOffer.turnOn(ids)
     }
 
     /// Asks for Accessibility (the key tap) and Input Monitoring (the PC boards' keys and Caps Lock).

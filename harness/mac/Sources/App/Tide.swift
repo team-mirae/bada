@@ -160,3 +160,66 @@ enum Tide {
         }
     }
 }
+
+/// The translators the app ships (Resources/tide, the repository's tide/), off: offered in the input
+/// menu while a keyboard one matches is connected (bada-tide v2 §11). The keyboards are read from the
+/// I/O Registry, so nothing is opened or sent.
+enum TideOffer {
+    private static let shipped: [(translator: TideTranslator, file: URL)] = {
+        guard let folder = Bundle.main.resourceURL?.appendingPathComponent("tide") else { return [] }
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }.compactMap { url in
+            guard let data = try? Data(contentsOf: url), let t = try? TideTranslator(json: data) else { return nil }
+            return (t, url)
+        }
+    }()
+
+    /// The ids of the translators in the settings folder now (a file that doesn't read counts by its name).
+    private static var onIDs: Set<String> {
+        let files = (try? FileManager.default.contentsOfDirectory(at: Tide.folder, includingPropertiesForKeys: nil)) ?? []
+        return Set(files.filter { $0.pathExtension == "json" }.map { url in
+            (try? Data(contentsOf: url)).flatMap { try? TideTranslator(json: $0) }?.id ?? url.deletingPathExtension().lastPathComponent
+        })
+    }
+
+    /// Every HID interface connected now, as the registry lists it.
+    private static var connected: [TideDevice] {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &iterator) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var out: [TideDevice] = []
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            func int(_ key: String) -> Int? {
+                IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int
+            }
+            if let v = int(kIOHIDVendorIDKey), let p = int(kIOHIDProductIDKey), let page = int(kIOHIDPrimaryUsagePageKey), let usage = int(kIOHIDPrimaryUsageKey) {
+                out.append(TideDevice(vendorID: v, productID: p, usagePage: page, usage: usage, version: int(kIOHIDVersionNumberKey) ?? 0))
+            }
+            IOObjectRelease(service)
+        }
+        return out
+    }
+
+    /// The translators to offer now, one group for each keyboard.
+    static var offers: [[TideTranslator]] {
+        guard !shipped.isEmpty else { return [] }
+        return TideTranslator.offers(shipped: shipped.map(\.translator), on: onIDs, connected: connected)
+    }
+
+    /// Turns a keyboard's translators on: copies each to the settings folder's `tide/<id>.json`
+    /// (never over a file there).
+    static func turnOn(_ ids: [String]) {
+        for id in ids {
+            guard let file = shipped.first(where: { $0.translator.id == id })?.file else { continue }
+            let target = Tide.folder.appendingPathComponent(id + ".json")
+            do {
+                try FileManager.default.createDirectory(at: Tide.folder, withIntermediateDirectories: true)
+                if !FileManager.default.fileExists(atPath: target.path) { try FileManager.default.copyItem(at: file, to: target) }
+                DiagnosticLog.note("tide: \(id) turned on from the app's translators")
+            } catch {
+                DiagnosticLog.note("tide: couldn't turn on \(id) (\(error))")
+            }
+        }
+        Tide.reload()
+    }
+}
