@@ -13,8 +13,10 @@
 // send goes on the device's own thread, so a keyboard that doesn't take it holds up nothing (§8: a
 // renewal that can't go now goes at the next one).
 //
-// Pairing (§3) runs only on the user's action, from the frontend's menu: Pair, UnpairAll, Forget.
-// What the user must do, and how it ended, comes back as `pairing` messages in plain words.
+// Pairing (§3) runs only on the user's action: from the frontend's menu (Pair, UnpairAll, Forget),
+// or from the command line's `bada tide pair`, `erase` and `forget`, requests on a Unix socket (Options::requests).
+// What the user must do, and how it ended, comes back as `pairing` messages in plain words, and to
+// the command line that asked.
 #pragma once
 
 #include <cstdint>
@@ -49,7 +51,11 @@ public:
         std::filesystem::path keys_dir;
         // Secure randomness. Unset: getrandom(2).
         tide::Random random;
+        // The socket the command line's requests come on (§3): RequestsPath(). Empty: none.
+        std::filesystem::path requests;
     };
+    // $XDG_RUNTIME_DIR/bada/tide.sock, else /tmp/bada-<uid>/tide.sock: beside the state's file.
+    static std::filesystem::path RequestsPath();
     explicit TideHub(Options options);
     ~TideHub();
     TideHub(const TideHub&) = delete;
@@ -85,6 +91,7 @@ public:
 
 private:
     struct Device;
+    struct Client;
     struct Problem {
         std::string file, path, code, message;
     };
@@ -103,7 +110,13 @@ private:
     void Finished(Device& d, const tide::Link::PairResult& result);
     void Forgotten(const tide::Link::Forgotten& forgotten);
     void LoadKeys(tide::Link& link);
-    void Say(const std::string& message, bool done) const;
+    void Say(const std::string& translator, const std::string& message, bool done, bool ok = false);
+    void Listen();
+    void Accept();
+    void ReadFrom(Client& c);
+    void Request(Client& c, const std::string& line);
+    void Tell(Client& c, const std::string& message, bool done, bool ok);
+    void DropClients(bool all);
     const tide::Translator* Pairable(const std::string& translator) const;
     std::set<std::string> RunningPrograms() const;
     std::uint64_t Now() const;
@@ -123,6 +136,10 @@ private:
     std::vector<Keyboard> keyboards_;  // as last told the frontend
     std::set<std::string> stored_;      // the translators bada has a key for
     std::filesystem::path keys_dir_;
+    // The command line's requests: the socket (ours to remove only when we made it), and who is
+    // connected.
+    int listen_ = -1;
+    std::vector<std::unique_ptr<Client>> clients_;
 };
 
 }  // namespace bada

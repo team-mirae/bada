@@ -8,7 +8,9 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -22,6 +24,7 @@
 #include <vector>
 
 #include "check.h"
+#include "json.h"
 #include "keys.h"
 #include "tide.h"
 #include "tide_crypto.h"
@@ -1493,6 +1496,177 @@ void HubV2() {
     Check(changes > 0, "the frontend heard of the changes");
 }
 
+// The command line's side of a request (§3): connects, sends one line, and reads the answers.
+struct Asker {
+    int fd = -1;
+    std::string got;
+    Asker(const fs::path& socket_path, const std::string& line) {
+        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un a = {};
+        a.sun_family = AF_UNIX;
+        std::copy(socket_path.native().begin(), socket_path.native().end(), a.sun_path);
+        if (connect(fd, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0) {
+            close(fd);
+            fd = -1;
+            return;
+        }
+        if (!line.empty() && write(fd, line.data(), line.size()) != static_cast<ssize_t>(line.size())) {
+            Check(false, "the request went");
+        }
+    }
+    ~Asker() {
+        if (fd >= 0) close(fd);
+    }
+    // Reads what has come; true once the hub closed the connection.
+    bool Closed() {
+        for (;;) {
+            pollfd p{fd, POLLIN, 0};
+            if (fd < 0 || poll(&p, 1, 0) <= 0) return false;
+            char b[512];
+            const ssize_t n = read(fd, b, sizeof(b));
+            if (n <= 0) return true;
+            got.append(b, static_cast<size_t>(n));
+        }
+    }
+    std::vector<json::Value> Lines() const {
+        std::vector<json::Value> out;
+        std::istringstream in(got);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (auto v = json::Parse(line)) out.push_back(std::move(*v));
+        }
+        return out;
+    }
+};
+
+void HubRequests() {
+    Fake fake;
+    Fake::Write(fake.root / "config/tide/ikarosu.json", ReadFile(std::string(BADA_ROOT) + "/tide/ikarosu.json"));
+    const fs::path keys = fake.root / "state/bada/tide-keys";
+    const fs::path sock = fake.root / "run/bada/tide.sock";
+    std::vector<std::string> said;
+    TideHub::Options options;
+    options.settings_dir = fake.root / "config";
+    options.sys_dir = fake.root / "sys";
+    options.dev_dir = fake.root / "dev";
+    options.proc_dir = fake.root / "proc";
+    options.keys_dir = keys;
+    options.requests = sock;
+    options.pairing = [&](const std::string& message, bool) { said.push_back(message); };
+    auto hub = std::make_unique<TideHub>(std::move(options));
+    Keyboard kb;
+    Wire wire(fake, kb, *hub);
+    hub->SetHost(Host{});
+    struct stat st = {};
+    Check(stat(sock.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600, "the socket: 0600");
+    Check(stat(sock.parent_path().c_str(), &st) == 0 && (st.st_mode & 0777) == 0700, "its folder: 0700");
+    wire.Run(1200);
+
+    // Not a request: answered, and nothing is paired.
+    {
+        Asker bad(sock, "{\"do\": \"dance\"}\n");
+        wire.Run(1000, [&] { return bad.Closed(); });
+        const auto lines = bad.Lines();
+        Check(lines.size() == 1 && lines[0].GetBool("done") && !lines[0].GetBool("ok", true) &&
+                  lines[0].GetString("message").find("can't read the request") != std::string::npos,
+              "a request it can't read: " + bad.got);
+        Check(said.empty(), "nothing was started");
+    }
+    // A translator that isn't there.
+    {
+        Asker none(sock, "{\"do\": \"pair\", \"translator\": \"nope\"}\n");
+        wire.Run(1000, [&] { return none.Closed(); });
+        const auto lines = none.Lines();
+        Check(lines.size() == 1 && !lines[0].GetBool("ok", true) &&
+                  lines[0].GetString("message").find("No keyboard nope:") == 0,
+              "no such keyboard: " + none.got);
+    }
+    // Silent: let go after a while, and nothing is paired.
+    {
+        Asker silent(sock, "");
+        wire.Run(6000, [&] { return silent.Closed(); });
+        Check(silent.Closed() && silent.got.empty(), "a client that asks nothing is let go");
+    }
+    // A second harness leaves the socket to the first.
+    {
+        TideHub::Options second;
+        second.settings_dir = fake.root / "elsewhere";
+        second.sys_dir = fake.root / "sys";
+        second.dev_dir = fake.root / "dev";
+        second.proc_dir = fake.root / "proc";
+        second.keys_dir = keys;
+        second.requests = sock;
+        TideHub other(std::move(second));
+    }
+    Check(fs::exists(sock), "the first harness's socket stays");
+
+    // Pair, with no translator named: the one connected keyboard. The prompt, then the outcome.
+    said.clear();
+    Asker pair(sock, "{\"do\": \"pair\"}\n");
+    wire.Run(1500, [&] { pair.Closed(); return !pair.Lines().empty(); });
+    auto lines = pair.Lines();
+    Check(lines.size() == 1 && !lines[0].GetBool("done", true) &&
+              lines[0].GetString("message").find("Hold A S D F") != std::string::npos,
+          "the prompt comes first: " + pair.got);
+    Check(said.size() == 1 && said[0] == lines[0].GetString("message"), "the menu's words, the same");
+    kb.presence = true;
+    wire.Run(2000, [&] { return pair.Closed(); });
+    kb.presence = false;
+    lines = pair.Lines();
+    Check(lines.size() == 2 && lines[1].GetBool("done") && lines[1].GetBool("ok") &&
+              lines[1].GetString("message").find("Paired with HHKB-Hybrid") == 0,
+          "paired, and the connection closed: " + pair.got);
+    Check(LoadKey(keys, "ikarosu").has_value(), "the key is kept");
+    wire.Run(2000, [&] { return hub->Status().find("\"state\":\"held\"") != std::string::npos; });
+    Check(hub->Status().find("\"state\":\"held\"") != std::string::npos, "held: " + hub->Status());
+
+    // Forget, with no translator named: the one keyboard bada has a key for. The keyboard frees the slot.
+    {
+        Asker forget(sock, "{\"do\": \"forget\"}\n");
+        wire.Run(3000, [&] { return forget.Closed(); });
+        const auto f = forget.Lines();
+        Check(f.size() == 1 && f[0].GetBool("done") && f[0].GetBool("ok") &&
+                  f[0].GetString("message").find("the keyboard freed its slot") != std::string::npos,
+              "forgotten, the slot freed: " + forget.got);
+        Check(!LoadKey(keys, "ikarosu").has_value() && kb.slots[0].empty(), "the key's file and the slot are gone");
+    }
+    // Nothing left to forget: named, it is done already; unnamed, there is no keyboard to pick.
+    {
+        Asker named(sock, "{\"do\": \"forget\", \"translator\": \"ikarosu\"}\n");
+        wire.Run(1000, [&] { return named.Closed(); });
+        const auto f = named.Lines();
+        Check(f.size() == 1 && f[0].GetBool("ok") && f[0].GetString("message").find("nothing to forget") != std::string::npos,
+              "named, nothing to forget: " + named.got);
+        Asker unnamed(sock, "{\"do\": \"forget\"}\n");
+        wire.Run(1000, [&] { return unnamed.Closed(); });
+        const auto g = unnamed.Lines();
+        Check(g.size() == 1 && !g[0].GetBool("ok", true) && g[0].GetString("message") == "bada has no key for any keyboard.",
+              "unnamed, no keyboard to pick: " + unnamed.got);
+    }
+    // Pair again, then erase every pairing: the prompt, then the outcome, and bada's key goes too.
+    {
+        kb.presence = true;
+        Asker again(sock, "{\"do\": \"pair\", \"translator\": \"ikarosu\"}\n");
+        wire.Run(3000, [&] { return again.Closed(); });
+        Check(again.Lines().size() == 2 && again.Lines()[1].GetBool("ok"), "paired again: " + again.got);
+        wire.Run(2000, [&] { return hub->Status().find("\"state\":\"held\"") != std::string::npos; });
+        Asker erase(sock, "{\"do\": \"erase\"}\n");
+        wire.Run(3000, [&] { return erase.Closed(); });
+        kb.presence = false;
+        const auto e = erase.Lines();
+        Check(e.size() == 2 && !e[0].GetBool("done", true) && e[0].GetString("message").find("Erasing every pairing") == 0 &&
+                  e[1].GetBool("ok") && e[1].GetString("message").find("is erased") != std::string::npos,
+              "erased: " + erase.got);
+        Check(!LoadKey(keys, "ikarosu").has_value(), "bada's key went with them");
+        bool any = false;
+        for (const auto& s : kb.slots) any = any || !s.empty();
+        Check(!any, "every slot on the keyboard is free");
+    }
+
+    hub.reset();
+    Check(!fs::exists(sock), "the socket goes with the harness");
+}
+
 }  // namespace
 
 int main() {
@@ -1511,5 +1685,6 @@ int main() {
     KeyFiles();
     Hub();
     HubV2();
+    HubRequests();
     return test::Finish("bada_tide_tests");
 }

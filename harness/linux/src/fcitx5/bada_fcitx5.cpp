@@ -491,6 +491,7 @@ private:
         options.key = [this](const bada::tide::Link::Key& key) { TideKey(key); };
         options.changed = [this] { TideStatusChanged(); };
         options.pairing = [this](const std::string& message, bool done) { TideSay(message, done); };
+        options.requests = bada::TideHub::RequestsPath();
         tide_ = std::make_unique<bada::TideHub>(std::move(options));
         if (tide_->fd() < 0) {
             tide_.reset();

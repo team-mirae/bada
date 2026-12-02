@@ -318,6 +318,18 @@ and should be checked on a desktop once, with the IME registered and added (abov
 5. The JIS language keys by hand on a PC JIS keyboard (injected keys can't stand in for the physical
    ones): 無変換, 変換, カタカナ/ひらがな, and 半角/全角 for full-width / half-width.
 
+## Limitations
+
+- **Korean preedit in Notepad shows as boxes.** Notepad's own RichEdit (Office's `riched20.dll`,
+  drawn with Direct2D) gives typed text the language of the thread's keyboard layout. bada is listed
+  under Japanese, so that is 0411, and while text is composing it draws Hangul as missing glyphs.
+  The text and its font are right (Malgun Gothic): the same Hangul shows once committed, Japanese
+  shows while composing, and the same composition draws right in Windows' own RichEdit, in that
+  RichEdit drawn with GDI, and under a Korean layout (0412). Marking the composition Korean
+  (`GUID_PROP_LANGID`) or showing it as an interim character doesn't change it. Only being listed
+  under Korean too would, which the design doesn't do. Measured on Windows 11 with Notepad
+  11.2609.11.0 (`riched20.dll` 16.0.20330.42276).
+
 ## Sending from another machine
 
 The harness can be written on another machine (a Mac, say) and built on Windows, which then has a

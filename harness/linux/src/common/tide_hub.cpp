@@ -3,7 +3,10 @@
 #include <fcntl.h>
 #include <sys/epoll.h>
 #include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -11,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -30,6 +34,12 @@ constexpr int kTickMs = 250;      // with a keyboard linked
 constexpr int kIdleMs = 2000;     // without: the translators and the devices are looked at
 constexpr int kScanMs = 2000;     // devices that came or went
 constexpr std::uint64_t kTimerTag = 0;
+// The epoll tags of the request socket and its clients; a device's is its serial, from 1.
+constexpr std::uint64_t kListenTag = 1ull << 63;
+constexpr std::uint64_t kClientTag = 1ull << 62;
+constexpr size_t kMaxClients = 8;
+constexpr size_t kMaxRequest = 4096;           // one JSON line
+constexpr std::uint64_t kRequestWaitMs = 5000;  // a client that says nothing is let go
 
 std::string ReadFile(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
@@ -132,6 +142,24 @@ struct TideHub::Device {
     bool gone = false;
 };
 
+// One connection of the command line (§3): one request, then the pairing's messages until `done`.
+struct TideHub::Client {
+    std::uint64_t serial = 0;
+    int fd = -1;
+    std::string buffer;
+    std::string translator;  // the keyboard whose messages it hears, once it asked
+    bool asked = false;
+    bool closed = false;
+    std::uint64_t since = 0;
+};
+
+fs::path TideHub::RequestsPath() {
+    if (const char* run = std::getenv("XDG_RUNTIME_DIR"); run && *run == '/') {
+        return fs::path(run) / "bada" / "tide.sock";
+    }
+    return fs::path("/tmp") / ("bada-" + std::to_string(::getuid())) / "tide.sock";
+}
+
 TideHub::TideHub(Options options) : options_(std::move(options)) {
     if (options_.sys_dir.empty()) options_.sys_dir = "/sys/class/hidraw";
     if (options_.dev_dir.empty()) options_.dev_dir = "/dev";
@@ -150,9 +178,15 @@ TideHub::TideHub(Options options) : options_(std::move(options)) {
     Scan();
     ArmTimer();
     PublishStatus();
+    if (!options_.requests.empty()) Listen();
 }
 
 TideHub::~TideHub() {
+    DropClients(true);
+    if (listen_ >= 0) {
+        close(listen_);
+        unlink(options_.requests.c_str());
+    }
     CloseAll();
     if (timer_ >= 0) close(timer_);
     if (epoll_ >= 0) close(epoll_);
@@ -388,6 +422,10 @@ std::set<std::string> TideHub::RunningPrograms() const {
 // hellos, renewals. The running programs are read every tick, so before every hello too (§7).
 void TideHub::Tick() {
     const std::uint64_t now = Now();
+    for (auto& c : clients_) {
+        if (!c->asked && now - c->since >= kRequestWaitMs) c->closed = true;
+    }
+    DropClients(false);
     if (now - last_scan_ >= kScanMs) {
         const size_t before = devices_.size();
         Scan();
@@ -452,6 +490,16 @@ void TideHub::Dispatch() {
             }
             continue;
         }
+        if (events[i].data.u64 == kListenTag) {
+            Accept();
+            continue;
+        }
+        if (events[i].data.u64 & kClientTag) {
+            for (auto& c : clients_) {
+                if (c->serial == events[i].data.u64 && !c->closed) ReadFrom(*c);
+            }
+            continue;
+        }
         for (auto& d : devices_) {
             if (d->serial != events[i].data.u64) continue;
             if (events[i].events & (EPOLLERR | EPOLLHUP)) d->gone = true;
@@ -462,6 +510,7 @@ void TideHub::Dispatch() {
         Scan();
         ArmTimer();
     }
+    DropClients(false);
     Tick();  // a hello answered: the state goes now
 }
 
@@ -502,9 +551,12 @@ void TideHub::PublishStatus() {
 
 // --- pairing (§3)
 
-void TideHub::Say(const std::string& message, bool done) const {
+void TideHub::Say(const std::string& translator, const std::string& message, bool done, bool ok) {
     Log(message);
     if (options_.pairing) options_.pairing(message, done);
+    for (auto& c : clients_) {
+        if (c->asked && !c->closed && c->translator == translator) Tell(*c, message, done, ok);
+    }
 }
 
 const tide::Translator* TideHub::Pairable(const std::string& translator) const {
@@ -549,7 +601,7 @@ void TideHub::UnpairAll(const std::string& translator) { StartPair(translator, t
 void TideHub::StartPair(const std::string& translator, bool erase) {
     const tide::Translator* t = Pairable(translator);
     if (!t) {
-        Say("No keyboard " + translator + " to pair: its translator isn't in the settings folder.", true);
+        Say(translator, "No keyboard " + translator + ": its translator isn't in the settings folder.", true);
         return;
     }
     const std::string name = KeyboardName(translator);
@@ -559,15 +611,15 @@ void TideHub::StartPair(const std::string& translator, bool erase) {
         if (p && p->id == translator) device = d.get();
     }
     if (!device) {
-        Say(name + " isn't connected.", true);
+        Say(translator, name + " isn't connected.", true);
         return;
     }
     if (device->link->pairing()) {
-        Say(name + ": a pairing runs already. " + std::string(erase ? "Erase" : "Pair") + " again once it ended.", true);
+        Say(translator, name + ": a pairing runs already. " + std::string(erase ? "Erase" : "Pair") + " again once it ended.", true);
         return;
     }
     if (device->link->phase() == tide::Link::Phase::kConflict) {
-        Say(name + " can't be paired now: a program that uses the same channel is running.", true);
+        Say(translator, name + " can't be paired now: a program that uses the same channel is running.", true);
         return;
     }
     // What to do first, before anything is sent (§3.2).
@@ -575,10 +627,10 @@ void TideHub::StartPair(const std::string& translator, bool erase) {
     if (!t->security.pairing.empty()) prompt += " (" + name + ": " + t->security.pairing + ".)";
     prompt = (erase ? "Erasing every pairing on " : "Pairing with ") + name + ". " + prompt;
     if (!device->link->StartPair(Now(), erase)) {
-        Say(name + " can't be paired now (no secure randomness).", true);
+        Say(translator, name + " can't be paired now (no secure randomness).", true);
         return;
     }
-    Say(prompt, false);
+    Say(translator, prompt, false);
     Tick();
 }
 
@@ -589,9 +641,9 @@ void TideHub::Finished(Device& d, const tide::Link::PairResult& r) {
     if (r.outcome == Outcome::kOk && !r.erase) {
         if (tide::SaveKey(keys_dir_, r.translator, r.key, &error)) {
             stored_.insert(r.translator);
-            Say("Paired with " + name + ", in slot " + std::to_string(r.key.slot) + ".", true);
+            Say(r.translator, "Paired with " + name + ", in slot " + std::to_string(r.key.slot) + ".", true, true);
         } else {
-            Say("Paired with " + name + " in slot " + std::to_string(r.key.slot) +
+            Say(r.translator, "Paired with " + name + " in slot " + std::to_string(r.key.slot) +
                     ", but bada couldn't keep the key (" + error + "): pair it again.",
                 true);
         }
@@ -599,21 +651,21 @@ void TideHub::Finished(Device& d, const tide::Link::PairResult& r) {
         // Every key on the keyboard is gone: bada's too (§3).
         tide::ForgetKey(keys_dir_, r.translator, &error);
         stored_.erase(r.translator);
-        Say("Every pairing on " + name + " is erased. Pair it again to use it.", true);
+        Say(r.translator, "Every pairing on " + name + " is erased. Pair it again to use it.", true, true);
     } else {
         const std::string what = r.erase ? "Nothing on " + name + " was erased" : name + " wasn't paired";
         switch (r.outcome) {
-            case Outcome::kTimeout: Say(what + ": it wasn't confirmed on the keyboard within 60 s.", true); break;
+            case Outcome::kTimeout: Say(r.translator, what + ": it wasn't confirmed on the keyboard within 60 s.", true); break;
             case Outcome::kFull:
-                Say(what + ": every slot on the keyboard is used. Erase All Pairings frees them.", true);
+                Say(r.translator, what + ": every slot on the keyboard is used. Erase All Pairings frees them.", true);
                 break;
             case Outcome::kBlocked:
-                Say(what + ": the keyboard refuses tide now (another program used its channel, or tide is off "
+                Say(r.translator, what + ": the keyboard refuses tide now (another program used its channel, or tide is off "
                            "in its current mode).",
                     true);
                 break;
-            case Outcome::kConflict: Say(what + ": " + r.conflict + " started, which uses the same channel.", true); break;
-            default: Say(what + ": the keyboard answered " + r.status + ".", true); break;
+            case Outcome::kConflict: Say(r.translator, what + ": " + r.conflict + " started, which uses the same channel.", true); break;
+            default: Say(r.translator, what + ": the keyboard answered " + r.status + ".", true); break;
         }
     }
     // Another keyboard of the same model shares the key (§3).
@@ -627,7 +679,7 @@ void TideHub::Forget(const std::string& translator) {
     const std::string name = KeyboardName(translator);
     std::string error;
     if (!tide::ForgetKey(keys_dir_, translator, &error)) {
-        Say("bada couldn't forget its key for " + name + ": " + error, true);
+        Say(translator, "bada couldn't forget its key for " + name + ": " + error, true);
         return;
     }
     stored_.erase(translator);
@@ -637,16 +689,172 @@ void TideHub::Forget(const std::string& translator) {
     for (auto& d : devices_) freeing = d->link->Forget(now, translator) || freeing;
     // Where the keyboard is asked, what it did is said when the link is done (Forgotten).
     if (!freeing) {
-        Say("bada forgot its key for " + name + ". The keyboard keeps the slot until Erase All Pairings.", true);
+        Say(translator, "bada forgot its key for " + name + ". The keyboard keeps the slot until Erase All Pairings.", true,
+            true);
     }
     Tick();
 }
 
 void TideHub::Forgotten(const tide::Link::Forgotten& f) {
     const std::string name = KeyboardName(f.translator);
-    if (f.freed) Say("bada forgot its key for " + name + ", and the keyboard freed its slot.", true);
-    else Say("bada forgot its key for " + name + ". The keyboard keeps the slot until Erase All Pairings.", true);
+    if (f.freed) Say(f.translator, "bada forgot its key for " + name + ", and the keyboard freed its slot.", true, true);
+    else Say(f.translator, "bada forgot its key for " + name + ". The keyboard keeps the slot until Erase All Pairings.", true, true);
     PublishStatus();
+}
+
+
+// --- the command line's requests (§3)
+
+// The socket, in a folder only the user can open. Another harness that listens already keeps it:
+// one answers, not two.
+void TideHub::Listen() {
+    const fs::path& path = options_.requests;
+    sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    if (path.native().size() >= sizeof(address.sun_path)) {
+        Log(path.string() + ": too long for a socket; no requests");
+        return;
+    }
+    std::copy(path.native().begin(), path.native().end(), address.sun_path);
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    ::chmod(path.parent_path().c_str(), 0700);
+    const int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (probe >= 0) {
+        const bool taken = connect(probe, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0;
+        close(probe);
+        if (taken) {
+            Log(path.string() + ": another harness takes the requests");
+            return;
+        }
+    }
+    unlink(path.c_str());  // left by a harness that ended
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    if (bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
+        ::chmod(path.c_str(), 0600) != 0 || listen(fd, 4) != 0) {
+        Log(path.string() + ": no requests (" + std::strerror(errno) + ")");
+        close(fd);
+        return;
+    }
+    epoll_event e = {};
+    e.events = EPOLLIN;
+    e.data.u64 = kListenTag;
+    epoll_ctl(epoll_, EPOLL_CTL_ADD, fd, &e);
+    listen_ = fd;
+}
+
+void TideHub::Accept() {
+    static std::uint64_t serial = 0;
+    for (;;) {
+        const int fd = accept4(listen_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0) return;
+        // Only the user's own programs (the folder says so too, except under /tmp).
+        ucred peer = {};
+        socklen_t size = sizeof(peer);
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0 || peer.uid != ::getuid() ||
+            clients_.size() >= kMaxClients) {
+            close(fd);
+            continue;
+        }
+        auto c = std::make_unique<Client>();
+        c->serial = kClientTag | ++serial;
+        c->fd = fd;
+        c->since = Now();
+        epoll_event e = {};
+        e.events = EPOLLIN;
+        e.data.u64 = c->serial;
+        epoll_ctl(epoll_, EPOLL_CTL_ADD, fd, &e);
+        clients_.push_back(std::move(c));
+    }
+}
+
+void TideHub::ReadFrom(Client& c) {
+    char buffer[512];
+    for (;;) {
+        const ssize_t n = read(c.fd, buffer, sizeof(buffer));
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        if (n <= 0) {
+            // Gone. A pairing it started goes on: the keyboard may already be asking.
+            c.closed = true;
+            return;
+        }
+        if (c.asked) continue;  // one request per connection
+        c.buffer.append(buffer, static_cast<size_t>(n));
+        const size_t newline = c.buffer.find('\n');
+        if (newline != std::string::npos) {
+            Request(c, c.buffer.substr(0, newline));
+        } else if (c.buffer.size() > kMaxRequest) {
+            Tell(c, "The request is too long.", true, false);
+        }
+        if (c.closed) return;
+    }
+}
+
+void TideHub::Request(Client& c, const std::string& line) {
+    c.asked = true;
+    const std::optional<json::Value> request = json::Parse(line);
+    const std::string what = request && request->IsObject() ? request->GetString("do") : "";
+    if (what != "pair" && what != "erase" && what != "forget") {
+        Tell(c, "bada can't read the request: it takes {\"do\": \"pair\" | \"erase\" | \"forget\", \"translator\": \"<id>\"}.",
+             true, false);
+        return;
+    }
+    const bool forget = what == "forget";
+    std::string translator = request->GetString("translator");
+    if (translator.empty()) {
+        // pair and erase: the one connected keyboard that can be paired; forget: the one bada has a key for.
+        std::vector<std::string> found;
+        for (const Keyboard& k : Keyboards()) {
+            if (forget ? k.paired : k.connected) found.push_back(k.translator);
+        }
+        if (found.empty()) {
+            Tell(c, forget ? "bada has no key for any keyboard." : "No keyboard that can be paired is connected.", true,
+                 false);
+            return;
+        }
+        if (found.size() > 1) {
+            std::string ids;
+            for (const std::string& id : found) ids += (ids.empty() ? "" : ", ") + id;
+            Tell(c, "Several keyboards: name one of " + ids + ".", true, false);
+            return;
+        }
+        translator = found.front();
+    }
+    if (forget && !stored_.count(translator)) {
+        Tell(c, "bada has no key for " + KeyboardName(translator) + ": nothing to forget.", true, true);
+        return;
+    }
+    c.translator = translator;
+    Log("the command line asks to " + what + " " + translator);
+    if (what == "pair") Pair(translator);
+    else if (what == "erase") UnpairAll(translator);
+    else Forget(translator);
+}
+
+// One JSON line; the last one closes the connection.
+void TideHub::Tell(Client& c, const std::string& message, bool done, bool ok) {
+    json::Value line = json::Object();
+    line.Set("message", json::Str(message)).Set("done", json::Bool(done));
+    if (done) line.Set("ok", json::Bool(ok));
+    const std::string text = json::Write(line) + "\n";
+    if (send(c.fd, text.data(), text.size(), MSG_NOSIGNAL | MSG_DONTWAIT) != static_cast<ssize_t>(text.size())) {
+        c.closed = true;
+    }
+    if (done) c.closed = true;
+}
+
+void TideHub::DropClients(bool all) {
+    for (auto it = clients_.begin(); it != clients_.end();) {
+        Client& c = **it;
+        if (all || c.closed) {
+            epoll_ctl(epoll_, EPOLL_CTL_DEL, c.fd, nullptr);
+            close(c.fd);
+            it = clients_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 }  // namespace bada
