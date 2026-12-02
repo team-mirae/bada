@@ -105,38 +105,72 @@ its interface, for a connected keyboard whose translator is on.
    now (another program used the channel, or the keyboard is in a mode where tide is off). K is
    dropped.
 
-**From the command line.** `bada tide pair`, `bada tide erase` and `bada tide forget`, each with
-an optional translator (the standard, §10.2), ask the running harness to do what its own **Pair
-keyboard**, **Erase all pairings** and **Forget this keyboard** commands do: the harness does it, and
-the command line prints what the harness says. Without a translator, `pair` and `erase` take the one
-connected keyboard of a major-2 translator, and `forget` the one keyboard the harness has a key for;
-with none or several the harness says so and does nothing. The command line never opens the keyboard
+**From the command line.** `bada tide pair`, `bada tide erase`, `bada tide forget` and `bada tide
+cancel`, each with an optional translator (the standard, §10.2), ask the running harness to do what
+its own **Pair keyboard**, **Erase all pairings**, **Forget this keyboard** and **Cancel forgetting**
+commands do: the harness does it, and the command line prints what the harness says. Without a
+translator, `pair` and `erase` take the one connected keyboard of a major-2 translator, `forget` the
+one keyboard the harness has a key for, and `cancel` the one whose forget is pending; with none or
+several the harness says so and does nothing. The command line never opens the keyboard
 and never sees K. A harness that takes these requests takes them only from programs of the
 same user; the keyboard's confirmation still guards the pairing. Where the harness takes no
 requests, the command says so.
 
 - Linux: a Unix socket, `$XDG_RUNTIME_DIR/bada/tide.sock` (else `/tmp/bada-<uid>/tide.sock`), in a
   folder of mode 0700; the harness also checks the peer's uid. One request per connection, one JSON
-  line: `{"do": "pair", "translator": "ikarosu"}`, with `"pair"`, `"erase"` or `"forget"`
-  (`translator` may be left out). The harness answers with JSON lines, `{"message": "…", "done":
-  false}` while the user has something to do, and last `{"message": "…", "done": true, "ok": true}`,
-  then closes. `ok` is true when it did what was asked: `pair`, the keyboard was paired and its key
-  kept; `erase`, every pairing on the keyboard was erased; `forget`, the harness no longer has a key
-  for it (the keyboard may keep the slot). A request the harness can't read is answered `done` with
-  `ok` false. Closing the connection early doesn't stop what was started.
+  line: `{"do": "pair", "translator": "ikarosu"}`, with `"pair"`, `"erase"`, `"forget"` or
+  `"cancel"` (`translator` may be left out). The harness answers with JSON lines, `{"message": "…",
+  "done": false}` while the user has something to do or a forget waits (each reason once, "Forget is
+  waiting: …"), and last `{"message": "…", "done": true, "ok": true}`, then closes. `ok` is true when
+  it did what was asked: `pair`, the keyboard was paired and its key kept; `erase`, every pairing on
+  the keyboard was erased; `forget`, the harness no longer has a key for it (the message says whether
+  the slot was freed, or the keyboard keeps it); `cancel`, a pending forget was cancelled and the key
+  kept. A `forget` that is cancelled ends with `ok` false. A `forget` while one is pending follows it
+  to its end. A request the harness can't read is answered `done` with `ok` false. Closing the
+  connection early doesn't stop what was started: a pending forget goes on until it ends or is
+  cancelled.
 - macOS and Windows: no requests yet.
 
 **Erase all pairings** (`unpair_all`) works the same way: the user's action, the same prompt, the
 same retries. It removes every harness's key from the keyboard, so every paired harness has to pair
 again. On `ok` the harness drops its own key.
 
-**Forget this keyboard** frees the harness's slot on the keyboard where it can, then drops the key.
-When the translator has `unpair` and the keyboard is connected, the harness sends `hello` (§4) and,
-if the reply's features include `unpair`, `unpair` with the stored slot and
-`tag = HMAC(K, "tide-unpair" ‖ Nk ‖ Nh)[0..16]`. Holding K is the proof, so no physical confirmation
-is asked for, and it can only erase the harness's own key. Whatever the answer, and after 5 s without
-one, the harness drops K. Where the keyboard can't unpair one key (no `unpair`, not connected, or no
-answer), it keeps the slot until **Erase all pairings**, and pairing again uses another slot.
+**Forget this keyboard** frees the harness's slot on the keyboard, then drops the key. The harness
+never drops K while the slot can still be freed later.
+
+1. Until the slot is freed, the forget is **pending**. K and its slot stay stored, and the key is
+   used for nothing else: no session, nothing taken (§6).
+2. Once the keyboard is connected and the link can send, the harness sends `hello` (§4) and, if the
+   reply's features include `unpair`, `unpair` with the stored slot and
+   `tag = HMAC(K, "tide-unpair" ‖ Nk ‖ Nh)[0..16]`. Holding K is the proof, so no physical
+   confirmation is asked for, and it can only erase the harness's own key. The answer:
+   - `ok`: the slot is free. The harness drops K and says so.
+   - `auth-failed`: as for `auth` (§4). If someone else's `hello` came between, start again.
+     Otherwise try the other slots, one `hello` each. When every slot failed, the keyboard no longer
+     has K: the harness drops K, and there is nothing to free.
+   - `no-session`: start again with `hello`.
+   - `blocked`: wait `retry_ms`, then start again (§5).
+   - Any other status (`unsupported`, `bad-value`, …): the keyboard couldn't do it now (ikarosu
+     answers `unsupported` when it can't write the slot). The forget stays pending, the harness says
+     what the keyboard answered, and it starts again a minute later.
+   - No answer: `hello` again, with §5's retries.
+3. Only where freeing is impossible does the harness drop K without it, and it says so: the
+   translator has no `unpair`, or the keyboard's `hello` reply lacks the `unpair` feature. The
+   keyboard keeps the slot until **Erase all pairings**, and pairing again uses another slot.
+4. Everything else only makes the forget wait: the keyboard isn't connected; a conflicting program
+   runs (§7); the keyboard answers `blocked`, an error, or nothing; it speaks another major now
+   (`unsupported` to `hello`; the link may hold a lease with its other translator meanwhile, §5); a
+   pairing or an erase runs. The harness tells the user why it waits, once, plainly, in its usual way
+   (a notification, or the pairing window), and again only when the reason changes. For example:
+   "Forget is waiting: HHKB Keymap Tool is running. Quit it to free the keyboard's slot." No time-out
+   drops K.
+5. The user can cancel a pending forget: the key is used again as before. **Pair keyboard** is
+   refused while a forget is pending (cancel it first). **Erase all pairings** may run; its `ok`
+   ends the forget too, since every slot is then free.
+6. A pending forget lives only in the running harness: it is not saved. If the harness stops first,
+   the key is still stored, so the keyboard comes back paired, and the user forgets it again.
+7. Two keyboards of one model share the key (below). The first that frees the slot, or that is found
+   not to hold K, or that can't unpair, ends the forget.
 
 **Where K is kept.** Never in the settings folder (it is meant to be read, copied and shared). Each
 harness uses what its platform offers to keep it from other programs:
@@ -356,7 +390,8 @@ Like the rest of the state, it is read-only and never saved.
   folder (§11).
 - A request from the command line (§3) is the user's action too: any program of the same user can
   send one. The keyboard's confirmation is what stops a `pair` or an `erase` the user didn't start.
-  `forget` asks for none: it can only drop the harness's own key, and the user pairs again.
+  `forget` asks for none: it can only drop the harness's own key, and the user pairs again. `cancel`
+  only keeps a key the harness has.
 - A harness never asks for the physical confirmation by itself. If a keyboard asks for one that the
   user didn't start, the user should treat it as suspicious.
 - **What major 2 protects.** Another program on the computer can't take the link (it has no K),
