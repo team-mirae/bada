@@ -328,7 +328,8 @@ final class BadaInputController: IMKInputController, TextTarget {
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettings(_:)), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Open Settings Folder", action: #selector(openSettingsFolder(_:)), keyEquivalent: ""))
         // bada-tide §3: pairing, for the keyboards connected now whose translator is major 2.
-        for t in Tide.pairable {
+        // A pending forget has only its cancel (§3: pairing waits for it).
+        for t in Tide.pairable where !t.forgetting {
             let pair = NSMenuItem(title: t.paired ? "Pair \(t.name) Again…" : "Pair Keyboard: \(t.name)…", action: #selector(pairTide(_:)), keyEquivalent: "")
             pair.representedObject = t.id
             menu.addItem(pair)
@@ -337,6 +338,11 @@ final class BadaInputController: IMKInputController, TextTarget {
                 forget.representedObject = t.id
                 menu.addItem(forget)
             }
+        }
+        for f in Tide.forgetting {
+            let keep = NSMenuItem(title: "Cancel Forgetting: \(f.name)", action: #selector(keepTide(_:)), keyEquivalent: "")
+            keep.representedObject = f.id
+            menu.addItem(keep)
         }
         if FileManager.default.fileExists(atPath: Bada.folder.appendingPathComponent("learned.json").path) {
             menu.addItem(NSMenuItem(title: "Forget What bada Learned", action: #selector(forgetLearned(_:)), keyEquivalent: ""))
@@ -393,6 +399,11 @@ final class BadaInputController: IMKInputController, TextTarget {
     @objc func forgetTide(_ sender: Any?) {
         guard let id = item(sender)?.representedObject as? String else { return }
         Tide.forget(id)
+    }
+
+    @objc func keepTide(_ sender: Any?) {
+        guard let id = item(sender)?.representedObject as? String else { return }
+        Tide.keep(id)
     }
 
     /// Deletes learned.json: the layouts' weights are as the settings give them again (§8.4).
