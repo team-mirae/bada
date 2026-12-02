@@ -144,6 +144,8 @@ private:
         : options_(std::move(options)), folder_(std::move(dir), options_.detected) {}
     // Mode and profile changed by a key, the indicator or the menu.
     void Select(Mode mode, const std::string& profile);
+    // A reply to a text field's event with `learned` (§8.4): written to learned.json.
+    void Learn(const Reply& reply);
     // After a reload: a profile that is gone can't stay selected.
     void Validate();
     void Onboard();

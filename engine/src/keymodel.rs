@@ -1,18 +1,21 @@
 //! The key models (the standard, §7.7; bada ime's spec §7.0): for each stock layout that can share a
 //! profile, a key n-gram model of its language typed on it. The symbols are the 48 typing keys, the
 //! same 48 with Shift, and the boundary before and after a word; a model says how likely each key is
-//! after the three before it. The buffer is `key-models` (`engine/data/key-models.bin`).
+//! after the few before it. The buffer is `key-models` (`engine/data/key-models.bin`), built by
+//! `tools/keymodel`.
 //!
 //! The ranker scores the staged keys under each enabled layout's model and turns the scores into a
 //! posterior over those layouts (engine.rs, `recompute`): the layout the keys look like wins.
 //!
-//! File, little-endian: `BKM1`, u32 version 1, u32 order, u32 alphabet (97), u32 models; per
-//! model u32 layout id and u32 length of its tables in bytes; then each model's tables: 97 costs
-//! (one symbol alone), and for every longer n-gram length: u32 histories, u32 continuations, the
-//! history keys (u32 each, ascending: the symbols as base-97 digits, oldest first), a backoff cost
-//! per history, a continuation count per history, then per continuation its symbol (ascending
-//! within a history) and its cost. Costs are −log2 of a probability in 1/16 bit, one byte.
-//! Smoothing is Witten–Bell; n-grams that add little are left out and found through the backoff.
+//! File, little-endian: `BKM2`, u32 version 2, u32 alphabet (97), u32 models; per model its
+//! layout's id (u8 length, then UTF-8), u8 order (1–8) and u32 length of its tables in bytes; then
+//! each model's tables: 97 costs (one symbol alone), and for every longer n-gram length: u32
+//! histories, u32 continuations, the history keys (u64 each, ascending: the symbols as base-97
+//! digits, oldest first), a backoff cost per history, a continuation count per history, then per
+//! continuation its symbol (ascending within a history) and its cost. Costs are −log2 of a
+//! probability in 1/16 bit, one byte. Each model has its own order: the one that reads its held-out
+//! words best (tools/keymodel). Smoothing is Witten–Bell; n-grams that add little are left out and
+//! found through the backoff.
 
 use crate::layout::{Layer, Press};
 
@@ -23,14 +26,13 @@ pub const BOUNDARY: u8 = 96;
 /// Cost units per bit.
 const STEP: f64 = 16.0;
 
-/// The layouts the models of bada ime 0.3.1's file belong to: it names them by their old numbers.
-const LEGACY: [(u32, &str); 5] =
-    [(0, "en-qwerty"), (10, "ko-2-set"), (15, "ko-bada-roman"), (20, "ja-kana"), (21, "ja-romaji")];
+/// The longest n-gram a model may have: seven keys of history fit a u64 key.
+pub const MAX_ORDER: usize = 8;
 
 /// N-grams of one length: histories with their continuations.
 struct Level {
     /// Each history's symbols as one number, ascending.
-    keys: Vec<u32>,
+    keys: Vec<u64>,
     backoffs: Vec<u8>,
     /// History `i`'s continuations are `symbols[first[i]..first[i + 1]]`, ascending.
     first: Vec<u32>,
@@ -39,7 +41,7 @@ struct Level {
 }
 
 struct Model {
-    layout: u32,
+    layout: String,
     unigrams: Vec<u8>,
     /// `levels[n]`: histories of n + 1 symbols.
     levels: Vec<Level>,
@@ -61,8 +63,8 @@ pub fn symbol(p: Press) -> Option<u8> {
 }
 
 /// A history's key: its symbols as base-97 digits, oldest first.
-pub fn history_key(symbols: &[u8]) -> u32 {
-    symbols.iter().fold(0, |k, &s| k * ALPHABET as u32 + s as u32)
+pub fn history_key(symbols: &[u8]) -> u64 {
+    symbols.iter().fold(0, |k, &s| k * ALPHABET as u64 + s as u64)
 }
 
 struct Reader<'a> {
@@ -77,6 +79,10 @@ impl<'a> Reader<'a> {
         Some(out)
     }
 
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.bytes(1)?[0])
+    }
+
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.bytes(4)?.try_into().ok()?))
     }
@@ -85,29 +91,31 @@ impl<'a> Reader<'a> {
 impl KeyModels {
     pub fn parse(data: &[u8]) -> Option<KeyModels> {
         let mut r = Reader { data, at: 0 };
-        if r.bytes(4)? != b"BKM1" || r.u32()? != 1 {
-            return None;
-        }
-        let order = r.u32()? as usize;
-        if !(1..=5).contains(&order) || r.u32()? as usize != ALPHABET {
+        if r.bytes(4)? != b"BKM2" || r.u32()? != 2 || r.u32()? as usize != ALPHABET {
             return None;
         }
         let count = r.u32()? as usize;
         let mut headers = Vec::new();
         for _ in 0..count {
-            headers.push((r.u32()?, r.u32()? as usize));
+            let length = r.u8()? as usize;
+            let id = std::str::from_utf8(r.bytes(length)?).ok()?.to_string();
+            let order = r.u8()? as usize;
+            if !(1..=MAX_ORDER).contains(&order) {
+                return None;
+            }
+            headers.push((id, order, r.u32()? as usize));
         }
         let mut models = Vec::new();
-        for (layout, length) in headers {
+        for (layout, order, length) in headers {
             let end = r.at.checked_add(length)?;
             let unigrams = r.bytes(ALPHABET)?.to_vec();
             let mut levels = Vec::new();
             for _ in 1..order {
                 let (histories, continuations) = (r.u32()? as usize, r.u32()? as usize);
-                let keys: Vec<u32> = r
-                    .bytes(histories.checked_mul(4)?)?
-                    .chunks_exact(4)
-                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                let keys: Vec<u64> = r
+                    .bytes(histories.checked_mul(8)?)?
+                    .chunks_exact(8)
+                    .map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()))
                     .collect();
                 // Ascending, for the binary search.
                 if !keys.windows(2).all(|w| w[0] < w[1]) {
@@ -137,6 +145,11 @@ impl KeyModels {
         (r.at == data.len()).then_some(KeyModels { models })
     }
 
+    /// The layouts that have a model, in the file's order.
+    pub fn layouts(&self) -> impl Iterator<Item = &str> {
+        self.models.iter().map(|m| m.layout.as_str())
+    }
+
     /// −log2 P(`next` | `history`) in 1/16 bit: the longest history that lists `next`, with the
     /// backoff cost of each longer one that doesn't.
     fn cost(model: &Model, history: &[u8], next: u8) -> u32 {
@@ -158,8 +171,7 @@ impl KeyModels {
     /// ln P(the keys | a word starts), and ln P(the word ends here | the keys). None without a model
     /// for the layout.
     pub fn score(&self, layout: &str, symbols: &[u8]) -> Option<(f64, f64)> {
-        let id = LEGACY.iter().find(|l| l.1 == layout)?.0;
-        let model = self.models.iter().find(|m| m.layout == id)?;
+        let model = self.models.iter().find(|m| m.layout == layout)?;
         let context = model.levels.len();
         let mut sequence = Vec::with_capacity(symbols.len() + 1);
         sequence.push(BOUNDARY);
@@ -177,18 +189,22 @@ mod tests {
     use super::*;
     use bada_compat::Key;
 
-    /// A file with one model for layout 10: every symbol alone costs `unigram`; after the boundary,
-    /// symbol 0 costs `listed` and the backoff costs `backoff`.
+    /// A file with one order-2 model for ko-2-set: every symbol alone costs `unigram`; after the
+    /// boundary, symbol 0 costs `listed` and the backoff costs `backoff`.
     fn file(unigram: u8, listed: u8, backoff: u8) -> Vec<u8> {
         let mut tables = vec![unigram; ALPHABET];
-        for v in [1u32, 1, BOUNDARY as u32] {
-            tables.extend(v.to_le_bytes());
-        }
+        tables.extend(1u32.to_le_bytes());
+        tables.extend(1u32.to_le_bytes());
+        tables.extend((BOUNDARY as u64).to_le_bytes());
         tables.extend([backoff, 1, 0, listed]);
-        let mut out = b"BKM1".to_vec();
-        for v in [1u32, 2, ALPHABET as u32, 1, 10, tables.len() as u32] {
+        let mut out = b"BKM2".to_vec();
+        for v in [2u32, ALPHABET as u32, 1] {
             out.extend(v.to_le_bytes());
         }
+        out.push(8);
+        out.extend(b"ko-2-set");
+        out.push(2);
+        out.extend((tables.len() as u32).to_le_bytes());
         out.extend(tables);
         out
     }
@@ -222,17 +238,20 @@ mod tests {
         let good = file(32, 16, 8);
         assert!(KeyModels::parse(&good[..good.len() - 1]).is_none());
         let mut other = good.clone();
-        other[..4].copy_from_slice(b"JKR4");
+        other[..4].copy_from_slice(b"BKM1");
         assert!(KeyModels::parse(&other).is_none());
     }
 
     #[test]
-    fn bada_imes_models_parse() {
+    fn the_shipped_models_parse() {
         let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/data/key-models.bin")).unwrap();
         let m = KeyModels::parse(&bytes).expect("engine/data/key-models.bin");
-        for layout in ["en-qwerty", "ko-2-set", "ko-bada-roman", "ja-kana", "ja-romaji"] {
+        let layouts: Vec<&str> = m.layouts().collect();
+        let typing = ["en-qwerty", "en-qwerty-us", "en-dvorak", "en-colemak", "ko-2-set", "ko-bada-roman", "ja-kana", "ja-romaji"];
+        assert_eq!(layouts, typing, "a model for every stock typing layout");
+        for layout in typing {
             assert!(m.score(layout, &[0]).is_some(), "{layout}");
         }
-        assert!(m.score("en-dvorak", &[0]).is_none());
+        assert!(m.score("uni-symbols", &[0]).is_none());
     }
 }

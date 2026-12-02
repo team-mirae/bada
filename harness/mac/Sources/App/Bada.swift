@@ -1,3 +1,4 @@
+import Carbon
 import Cocoa
 
 /// What every text field of the process shares: the engine's description, its data, the one
@@ -78,6 +79,10 @@ enum Bada {
                 // The folder is there from the first run on: other programs write into it.
                 try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 watcher = FolderWatcher(folder, ignoring: FolderWatcher.isNotSettings) { reload() }
+                // What was learned and not yet written is written on the way out.
+                NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+                    writeLearned()
+                }
                 Tide.reload()
             }
         } catch EngineDescription.Refusal.abi(let name, let major) {
@@ -87,6 +92,32 @@ enum Bada {
             refusal = "the engine's description can't be read"
         }
         if let refusal { NSLog("bada: %@", refusal) }
+    }
+
+    private static var learnedWriteScheduled = false
+
+    /// A reply to a text field's event. If the engine learned from a choice (§8.4), its counts are
+    /// written to learned.json, at most once a second: the last counts win. Not in a password field.
+    static func keep(learnedFrom reply: Reply) {
+        guard let store, !IsSecureEventInputEnabled(), store.take(learned: reply), !learnedWriteScheduled else { return }
+        learnedWriteScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            learnedWriteScheduled = false
+            writeLearned()
+        }
+    }
+
+    static func writeLearned() {
+        do {
+            try store?.writeLearned()
+        } catch {
+            DiagnosticLog.note("learned.json can't be written: \(error.localizedDescription)")
+        }
+    }
+
+    /// The input menu's "Forget What bada Learned": learned.json goes, and the session forgets.
+    static func forgetLearned() {
+        store?.forgetLearned()
     }
 
     /// The folder changed: read it again, and let everything that depends on the settings follow.

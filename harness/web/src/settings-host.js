@@ -9,9 +9,11 @@ const print = value => JSON.stringify(value, null, 2) + "\n";
 export function webHost(h, stock) {
   const files = () => {
     const settings = h().store.text(S.STORE.settings), dictionary = h().store.text(S.STORE.dictionary);
+    const learned = h().store.text(S.STORE.learned);
     return {
       settings: settings == null ? null : { text: settings, modified: 0 },
       dictionary: dictionary == null ? null : { text: dictionary, modified: 0 },
+      learned: learned == null ? null : { text: learned, modified: 0 },
       layouts: Object.entries(h().customLayouts).map(([id, value]) => ({ id, text: print(value), modified: 0 })),
       history: [],   // nothing is kept of earlier files here
     };
@@ -51,6 +53,7 @@ export function webHost(h, stock) {
     },
     remove: async name => {
       if (name === "dictionary.json") return { ...checked(h().loadDictionary("")), files: files() };
+      if (name === "learned.json") return { ...checked(h().forgetLearned()), files: files() };
       if (layoutId(name)) return { ...checked(h().removeLayout(layoutId(name))), files: files() };
       return refused(`${name} can't be removed`);
     },

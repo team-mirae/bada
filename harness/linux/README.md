@@ -73,7 +73,7 @@ user's is read or written, and a Fcitx5 that is running is left alone.
 |---|---|
 | `bada_keytable_cases` | Replays **every case and every sequence** of `docs/cases/key-table.json` on `src/core/keytable` (§9.6), and checks that the presets are the standard's |
 | `bada_transcript` | Replays `tools/conformance/transcripts/any-engine.jsonl` and `bada.jsonl` on the linked engine, through the engine wrapper. Every reply is applied to a plain text field as §6.3 says, and the field is checked against it |
-| `bada_core_tests` | The core, typing into the engine: the settings folder and its watch, the key flow, `types`, Caps Lock, pairs, `ask`, two fields, a password field, the state and its D-Bus signal. Run again with ASan and UBSan |
+| `bada_core_tests` | The core, typing into the engine: the settings folder and its watch, the key flow, `types`, Caps Lock, pairs, `ask`, learning from choices, two fields, a password field, the state and its D-Bus signal. Run again with ASan and UBSan |
 | `bada_fcitx5_e2e` | The addon in a Fcitx5 instance inside the test, with Fcitx5's own test frontend: keys in with keysym and keycode, commits, preedit, menu and state out |
 | `tests/e2e/fcitx5_dbus.py` | The addon installed into a staging folder and loaded by a fresh `fcitx5`, driven over D-Bus as an app drives it. The state is read from the file and from the signal |
 
@@ -144,6 +144,12 @@ it changes (inotify) and when a field gains focus.
 | `settings.json`, `harness["com.teammirae.bada.linux"]` | This harness's own settings (below) |
 | `layouts/*.json` | To the engine, one `layout` event each, before the settings (§7.6). A file removed is a layout removed. The settings are sent again whenever a layout changed, so that settings naming a layout that is gone show as a problem |
 | `dictionary.json` | To the engine, with a `dictionary` event (§11) |
+| `learned.json` | To the engine, with a `learned` event, last (§8.4). Removed, the engine forgets what it learned |
+
+**The harness writes `learned.json` itself.** When a reply to a field's event has `learned` (only
+with `engine.henkan.learn` on), its counts are written whole: a temporary file, then a rename. The
+watch sees the write, and the harness doesn't send its own file back to the engine; a file another
+process wrote is read as usual.
 
 **A file that can't be used changes nothing.** Invalid JSON, another `format`, a key table with an
 error, or settings the engine refuses: what was in effect stays, all of it, and the problems are

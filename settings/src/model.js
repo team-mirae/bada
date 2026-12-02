@@ -280,3 +280,36 @@ export function readDictionary(text) {
   return { positive: words(positive), negative: words(negative), rest };
 }
 export const printDictionary = d => JSON.stringify({ format: DICTIONARY_FORMAT, version: 1, ...d.rest, positive: d.positive, negative: d.negative }, null, 2) + "\n";
+
+// ---------- what was learned (the standard, §8.4) ----------
+
+export const LEARNED_FORMAT = "bada-learned/1";
+
+/** `learned.json`'s text read: `{profiles}`, or null when there is none or it isn't one. */
+export function readLearned(text) {
+  if (text == null || !String(text).trim()) return null;
+  let file;
+  try { file = JSON.parse(text); } catch { return null; }
+  if (!file || file.format !== LEARNED_FORMAT || !file.profiles || typeof file.profiles !== "object") return null;
+  return { profiles: file.profiles };
+}
+
+/**
+ * The weight a layout's counts make, as the engine makes it (§8.4): 1 with nothing learned, and
+ * between 0.9 and 1.1.
+ */
+export function learnedWeight(counts) {
+  if (!counts) return 1;
+  const n = k => (Number.isFinite(counts[k]) ? counts[k] : 0);
+  const logit = p => Math.log(p / (1 - p));
+  const up = (Math.min(n("chosen"), n("below")) + 5) / (n("below") + 100);
+  const down = (Math.min(n("passed"), n("top")) + 5) / (n("top") + 100);
+  return Math.min(1.1, Math.max(0.9, Math.exp(0.035 * (logit(up) - logit(down)))));
+}
+
+/** What was learned in one profile: `{choices, weights: {layout: weight}}`. Nothing: 0 and `{}`. */
+export function learnedIn(learned, profile) {
+  const p = learned?.profiles?.[profile];
+  const layouts = p && typeof p.layouts === "object" ? p.layouts : {};
+  return { choices: Number.isFinite(p?.choices) ? p.choices : 0, weights: Object.fromEntries(Object.entries(layouts).map(([id, c]) => [id, learnedWeight(c)])) };
+}

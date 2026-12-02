@@ -142,6 +142,8 @@ struct Init {
     settings: Option<Value>,
     #[serde(default)]
     dictionary: Option<Value>,
+    #[serde(default)]
+    learned: Option<Value>,
 }
 
 pub fn session_new<E: Engine>(data: *const E::Data, init: *const c_char) -> *mut SessionHandle<E> {
@@ -172,6 +174,9 @@ pub fn session_new<E: Engine>(data: *const E::Data, init: *const c_char) -> *mut
         }
         if let Some(dictionary) = init.dictionary.filter(|_| takes("dictionary")) {
             E::dictionary(&session, Change::Set(dictionary));
+        }
+        if let Some(learned) = init.learned.filter(|_| takes("learned")) {
+            E::learned(&session, Change::Set(learned));
         }
         SessionHandle { session: Arc::new(session), events, reply: Mutex::new(CString::default()) }
     }));
@@ -217,6 +222,7 @@ fn session_event<E: Engine>(session: &E::Session, event: SessionEvent) -> String
         SessionEvent::Settings { change, dry } => E::settings(session, change, dry),
         SessionEvent::Layout { change, dry } => E::layout(session, change, dry),
         SessionEvent::Dictionary { change } => E::dictionary(session, change),
+        SessionEvent::Learned { change } => E::learned(session, change),
     }));
     match reply {
         Ok(reply) => json(&reply),

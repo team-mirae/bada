@@ -153,7 +153,7 @@ fn writes_are_checked_keep_history_and_stay_in_the_folder() {
     let files = |folder: &Folder| folder.files();
     assert_eq!(
         files(&folder),
-        json!({"settings": null, "dictionary": null, "layouts": [], "history": []}),
+        json!({"settings": null, "dictionary": null, "learned": null, "layouts": [], "history": []}),
         "a new install"
     );
 
@@ -256,6 +256,13 @@ fn writes_are_checked_keep_history_and_stay_in_the_folder() {
     assert!(folder.remove("dictionary.json").ok, "a file that is gone is removed already");
     assert_eq!(files(&folder)["layouts"], json!([]));
     assert_eq!(files(&folder)["dictionary"], Value::Null);
+    // learned.json is the input method's to write: the folder shows it and removes it (§8.4).
+    let learned = r#"{"format": "bada-learned/1", "profiles": {}}"#;
+    assert!(!folder.write("learned.json", learned).ok, "the input method writes learned.json");
+    std::fs::write(dir.join("learned.json"), learned).unwrap();
+    assert_eq!(files(&folder)["learned"]["text"], json!(learned));
+    assert!(folder.remove("learned.json").ok && folder.remove("learned.json").ok);
+    assert_eq!(files(&folder)["learned"], Value::Null);
     fn left(dir: &Path, out: &mut Vec<String>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             if entry.path().is_dir() {
@@ -366,7 +373,7 @@ fn the_page_is_served_and_asks_through_the_interface() {
 
     // A new install, a check, a write.
     let (_, files) = page.call("GET", "/api/files", Value::Null);
-    assert_eq!(files, json!({"settings": null, "dictionary": null, "layouts": [], "history": []}));
+    assert_eq!(files, json!({"settings": null, "dictionary": null, "learned": null, "layouts": [], "history": []}));
     let good = example(|_| {});
     let (status, checked) = page.call("POST", "/api/check", json!({"settings": good}));
     assert_eq!((status, &checked["ok"], &checked["problems"]), (200, &json!(true), &json!([])));
@@ -411,6 +418,8 @@ fn the_page_is_served_and_asks_through_the_interface() {
     let (_, removed) = page.call("POST", "/api/remove", json!({"name": "layouts/ko-my-2-set.json"}));
     assert_eq!((&removed["ok"], &removed["files"]["layouts"]), (&json!(true), &json!([])));
     assert_eq!(page.call("POST", "/api/remove", json!({"name": "settings.json"})).1["ok"], json!(false));
+    let (_, forgot) = page.call("POST", "/api/remove", json!({"name": "learned.json"}));
+    assert_eq!((&forgot["ok"], &forgot["files"]["learned"]), (&json!(true), &Value::Null));
 
     // The wrong method, a call the host doesn't have.
     assert_eq!(page.call("GET", "/api/write", Value::Null).0, 405);

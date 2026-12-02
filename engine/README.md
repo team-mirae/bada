@@ -16,7 +16,7 @@ or `.so`), its functions `bada_*`, its header [include/bada.h](include/bada.h).
 | `src/field.rs` | One text field: staging, the menu, fix, actions, ranking, replies |
 | `src/data.rs` | Named buffers: word lists, kanji, key models; the user dictionary |
 | `src/kanji.rs`, `src/romaji.rs`, `src/keymodel.rs`, `src/width.rs`, `src/hangul.rs`, `src/script.rs` | The general machinery, from bada ime 0.3.1 |
-| `data/` | bada ime 0.3.1's data, with its licenses: passed to the engine as named buffers |
+| `data/` | bada ime 0.3.1's data, with its licenses: passed to the engine as named buffers. `key-models.bin` is built by [tools/keymodel](../tools/keymodel/) |
 | `tests/typing.rs` | Typing through the C ABI, with bada ime's own test words |
 
 ```sh
@@ -29,6 +29,5 @@ cargo run -q -p bada-engine --example header > engine/include/bada.h    # after 
 - **Search** (`uni-unicode`, `uni-symbols`, `uni-emojis`): the search as typed shows, but nothing is found.
 - **bada roman's ranking**: its other readings, the jamo model, the romaji shortcuts and the English
   dictionary. The spelling itself types.
-- **Lookups** (`ko-2-set.hanja`), **a word and its particle**, and key models for `en-qwerty-us`,
-  `en-dvorak` and `en-colemak`.
+- **Lookups** (`ko-2-set.hanja`) and **a word and its particle**.
 - **The pack**: the data is still separate files.

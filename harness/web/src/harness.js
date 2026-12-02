@@ -1,6 +1,7 @@
 // The web harness without its page: keys in, the engine fed, replies applied to the text field
-// (the standard, §6.3: `press`), the key table carried out (§9), the settings, layouts and
-// dictionary read from storage and fed to the session, and the state published (§6.7).
+// (the standard, §6.3: `press`), the key table carried out (§9), the settings, layouts,
+// dictionary and what was learned read from storage and fed to the session, what is learned kept
+// (§8.4), and the state published (§6.7).
 // No DOM here: app.js binds it to the page, and test/smoke.mjs types on it as the page does.
 
 import { Field } from "./field.js";
@@ -25,7 +26,7 @@ function capitals(text) {
 export class Harness {
   /**
    * - `engine`: an Engine (engine.js) whose session was started with the harness's name alone.
-   * - `storage`: where the settings, layouts and dictionary are kept (localStorage, or its like).
+   * - `storage`: where the settings, layouts, dictionary and what was learned are kept (localStorage, or its like).
    * - `platform`: "mac" or "pc": which preset the key table takes before a language key is seen.
    * - `language`: the language of names shown ("en", "ko", "ja").
    */
@@ -43,7 +44,7 @@ export class Harness {
     this.active = false;       // the text field has the keyboard
     this.reply = NOTHING;      // the last reply to the field: the engine's state (§6.1)
     this.layouts = engine.describe.layouts ?? [];
-    this.problems = { settings: [], layouts: {}, dictionary: [] };
+    this.problems = { settings: [], layouts: {}, dictionary: [], learned: [] };
     this.dictionary = { positive: 0, negative: 0 };
     this.sawKeys = new Set();
     /** Called when anything that shows may have changed. */
@@ -85,6 +86,10 @@ export class Harness {
     const dictionary = this.store.json(S.STORE.dictionary);
     if (dictionary.problem) this.problems.dictionary = [{ path: "", code: "bad-value", message: dictionary.problem, level: "error" }];
     else if (dictionary.value !== undefined) this.feedDictionary(dictionary.value);
+
+    const learned = this.store.json(S.STORE.learned);
+    if (learned.problem) this.problems.learned = [{ path: "", code: "bad-json", message: learned.problem, level: "error" }];
+    else if (learned.value !== undefined) this.feedLearned(learned.value);
 
     // A new field is told its mode and profile (§3.1): the ones the page was last left in.
     const last = this.store.json(S.STORE.last).value;
@@ -143,6 +148,8 @@ export class Harness {
       if (reply.ok) this.reply = reply;
       else if (reply.error?.code === "panic") this.reply = NOTHING;
       else this.onwarn?.(`The engine refused ${e.type}${e.name ? " " + e.name : ""}: ${reply.error?.code} (${reply.error?.message ?? ""})`);
+      // A key that made the engine learn: everything it has learned now, to keep (§8.4).
+      if (reply.ok && reply.learned != null) this.keepLearned(reply.learned);
       return reply;
     };
     const reply = one(event);
@@ -453,6 +460,36 @@ export class Harness {
     return result;
   }
 
+  // ---------- what was learned from the user's choices (§8.4) ----------
+
+  /** What was learned as storage has it, as text: "" when nothing was. */
+  get learnedText() {
+    return this.store.text(S.STORE.learned) ?? "";
+  }
+
+  feedLearned(value) {
+    const reply = this.engine.send(null, { type: "learned", value });
+    this.problems.learned = reply.problems ?? [];
+    if (!reply.ok && !this.problems.learned.length) {
+      this.problems.learned = [{ path: "", code: reply.error?.code ?? "invalid", message: reply.error?.message ?? "the engine refused what was learned", level: "error" }];
+    }
+    return { ok: !!reply.ok, problems: this.problems.learned };
+  }
+
+  /** Keeps what the session has learned now: the whole of it, in place of what was kept. */
+  keepLearned(value) {
+    const failed = this.store.write(S.STORE.learned, JSON.stringify(value));
+    this.problems.learned = failed ? [{ path: "", code: "not-kept", message: failed, level: "warning" }] : [];
+  }
+
+  /** Forgets everything learned: the session's, and what storage kept. */
+  forgetLearned() {
+    const result = this.feedLearned(null);
+    if (result.ok) this.store.write(S.STORE.learned, null);
+    this.changed();
+    return result;
+  }
+
   // ---------- the published state (§6.7) ----------
 
   /** `bada-compatible-state/2`: the last reply's display fields, and the harness's own. */
@@ -464,6 +501,7 @@ export class Harness {
       ...this.problems.settings.map(p => ({ ...p, file: "settings.json" })),
       ...Object.entries(this.problems.layouts).flatMap(([id, list]) => list.map(p => ({ ...p, file: `layouts/${id}.json` }))),
       ...this.problems.dictionary.map(p => ({ ...p, file: "dictionary.json" })),
+      ...this.problems.learned.map(p => ({ ...p, file: "learned.json" })),
     ];
     return {
       format: "bada-compatible-state/2",

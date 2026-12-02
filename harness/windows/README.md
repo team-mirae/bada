@@ -74,7 +74,7 @@ tools\test.ps1 -Registered   # the text service as the registered profile (tools
 |---|---|
 | `bada_keytable_cases` | Replays **every case and every sequence** of `docs/cases/key-table.json` on `src/core/keytable` (§9.6), and checks that the presets are the standard's |
 | `bada_transcript` | Replays `tools/conformance/transcripts/any-engine.jsonl` and `bada.jsonl` on the linked engine, through the engine wrapper, applying every reply to a plain text field as §6.3 says |
-| `bada_core_tests` | The core, typed into the linked engine: Windows' keys, the settings folder, the key flow, `types`, Caps Lock, two fields and a password field, the mode shared between processes, and the published state with its shared-memory block |
+| `bada_core_tests` | The core, typed into the linked engine: Windows' keys, the settings folder, the key flow, `types`, Caps Lock, two fields and a password field, the mode shared between processes, the published state with its shared-memory block, and `learned.json` |
 | `bada_state_tests` | The state's shared memory, written and read as the text service and a reader do; the window message |
 | `bada_tide_tests` | bada-tide's core: SHA-256, HMAC-SHA-256 and ChaCha20 on their standard vectors (FIPS 180, RFC 4231, RFC 8439), the repository's translators, templates, the deny list (§10), major 1's lease on a clock of its own (`hello`, renewals, take, keys, a quiet keyboard, a conflict, `blocked`, `no-lease`, a keyboard that never answers), and major 2 against a keyboard simulated in the test, a port of ikarosu's: pairing (presence needed, then ok; every slot used; erase; 60 s), the session, a hello reply to someone else's challenge, a state reply that isn't bada's, a replayed event, every slot refusing the key, `blocked`, `unsupported`, and v2 falling back to v1 |
 | `bada_tsf_host` | **The text service end to end**, with no desktop: a TSF thread manager and a document on an `ITextStoreACP` of the test's own, the service activated on it, every key fed in through its key event sink, the text read back out of the store. Covers QWERTY muhenkan, the JIS legends, Caps Lock, Korean 2-set (`gks` → 한, Space commits), romaji (`ka` → か), a mode switch and a profile switch through the key table, the menu and its display attributes, 半角/全角 reading the selection, a pair of language keys, a settings error in the state, and the mode shared across two processes |
@@ -165,7 +165,7 @@ profile may have several. A fuller file, with the key table and this harness's o
 
 `%APPDATA%\bada` is the standard's folder (§10.1). The harness reads it at the start, when a field
 gains focus, and a few times a second while keys are pressed (so a file written while typing is
-taken up). Nothing is ever written here by the harness, and nothing is read from the registry.
+taken up). The harness writes one file here, `learned.json`, and reads nothing from the registry.
 
 | File | Goes |
 |---|---|
@@ -174,6 +174,12 @@ taken up). Nothing is ever written here by the harness, and nothing is read from
 | `settings.json`, `harness["com.teammirae.bada.windows"]` | This harness's own settings (below) |
 | `layouts\*.json` | To the engine, one `layout` event each, before the settings (§7.6) |
 | `dictionary.json` | To the engine, with a `dictionary` event (§11) |
+| `learned.json` | To the engine, with a `learned` event (§8.4); deleted, `learned` with `value: null` |
+
+**Learning from choices** (§8.4) is on when `engine.henkan.learn` is. A reply with `learned` is
+written to `learned.json`: a temporary file, then a rename over the old one. Each app has its own
+session and writes all its counts; the last write wins, and every app takes the file again when it
+changes. An app doesn't read back a file it wrote itself.
 
 **A file that can't be used changes nothing.** Invalid JSON, another `format`, a key table with an
 error, or settings the engine refuses: what was in effect stays, all of it, and the problems are

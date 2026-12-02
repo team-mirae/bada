@@ -1,7 +1,7 @@
-//! The settings folder (the standard, §10.1): `settings.json`, `layouts/*.json`, `dictionary.json`
-//! and `history/`. Every write is checked first, goes to a temporary file and is renamed, so the
-//! input method that watches the folder never reads half a file. Names are checked, not trusted:
-//! nothing outside the folder is read or written.
+//! The settings folder (the standard, §10.1): `settings.json`, `layouts/*.json`, `dictionary.json`,
+//! `learned.json` and `history/`. Every write is checked first, goes to a temporary file and is
+//! renamed, so the input method that watches the folder never reads half a file. Names are
+//! checked, not trusted: nothing outside the folder is read or written.
 
 use std::fs;
 use std::io;
@@ -13,6 +13,10 @@ use serde_json::{Value, json};
 
 use crate::check::{self, Checked};
 use crate::keys::is_layout_id;
+
+/// What was learned from the user's choices (§8.4). The input method writes it; the folder only
+/// shows it and removes it.
+pub const LEARNED: &str = "learned.json";
 
 /// How many replaced `settings.json` files `history/` keeps.
 pub const HISTORY: usize = 20;
@@ -202,6 +206,7 @@ impl Folder {
         json!({
             "settings": Folder::file(&Name::Settings.path(&self.dir)),
             "dictionary": Folder::file(&Name::Dictionary.path(&self.dir)),
+            "learned": Folder::file(&self.dir.join(LEARNED)),
             "layouts": layouts,
             "history": history,
         })
@@ -283,11 +288,16 @@ impl Folder {
         }
     }
 
-    /// Removes `dictionary.json` or a layout of the user's. A file that isn't there is removed already.
+    /// Removes `dictionary.json`, `learned.json` (which forgets what was learned, §8.4) or a layout
+    /// of the user's. A file that isn't there is removed already.
     pub fn remove(&self, name: &str) -> Outcome {
         let path = match Name::parse(name) {
             Some(name @ (Name::Dictionary | Name::Layout(_))) => name.path(&self.dir),
-            _ => return Outcome::refused("name", "bad-value", "only dictionary.json or layouts/<id>.json is removed"),
+            _ if name == LEARNED => self.dir.join(LEARNED),
+            _ => {
+                let message = "only dictionary.json, learned.json or layouts/<id>.json is removed";
+                return Outcome::refused("name", "bad-value", message);
+            }
         };
         match fs::remove_file(&path) {
             Ok(()) => Outcome { ok: true, problems: vec![] },

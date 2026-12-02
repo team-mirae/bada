@@ -1,6 +1,7 @@
 //! `bada type --profile <id> "<keys>"` (the standard, §10.2): types on the engine with no text field
 //! and prints the result, to test a profile or a custom layout. The settings folder's layouts,
-//! settings and dictionary are loaded as a harness loads them; nothing is written.
+//! settings, dictionary and what was learned are loaded as a harness loads them; nothing is
+//! written.
 //!
 //! The keys: each character is typed as on a JIS keyboard (`a`, `A` with ⇧, `!` as ⇧1, a space as
 //! Space, a newline as Enter); `{Code}` sends a key by its `KeyboardEvent.code` (`{Backspace}`,
@@ -144,6 +145,11 @@ pub fn run(folder: &Folder, profile: Option<&str>, keys: &str) -> Answer {
     if let Ok(t) = std::fs::read_to_string(folder.dir.join("dictionary.json")) {
         if let Ok(v) = serde_json::from_str::<Value>(&t) {
             problems.extend(session.dictionary(Change::Set(v)).problems);
+        }
+    }
+    if let Ok(t) = std::fs::read_to_string(folder.dir.join(crate::folder::LEARNED)) {
+        if let Ok(v) = serde_json::from_str::<Value>(&t) {
+            problems.extend(session.learned(Change::Set(v)).problems);
         }
     }
     let mut field = Field::new(session);

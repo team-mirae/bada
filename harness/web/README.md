@@ -28,7 +28,7 @@ which has no page at its root.
 | `test/field.mjs` | The text field model against §6.3, rule by rule, with replies written by hand |
 | `test/conformance.mjs` | The transcripts of [tools/conformance](../../tools/conformance) (`any-engine.jsonl`, `bada.jsonl`) on the wasm: raw through `bada_send`, then again with every reply applied to a text field model, whose text is checked after each |
 | `test/layout.mjs` | The layout editor's model on the layout schema and the stock layouts: every stock layout fits, every field has a description, and a new layout of each way of reading is one the engine takes |
-| `test/smoke.mjs` | Typing through `src/harness.js`, the code the page uses: muhenkan, Korean 2-set, romaji, the key table, profiles, settings, layouts, the dictionary, the state, a trap in the engine |
+| `test/smoke.mjs` | Typing through `src/harness.js`, the code the page uses: muhenkan, Korean 2-set, romaji, the key table, profiles, settings, layouts, the dictionary, what is learned, the state, a trap in the engine |
 
 No test opens a browser.
 
@@ -41,7 +41,7 @@ No test opens a browser.
 | `src/field.js` | The text field model: text, selection, marked range. `apply` is §6.3 |
 | `src/keytable.js` | The key table (§9), with no DOM: bindings, actions, pairs, Caps Lock, the presets, and a check of the `keys` part |
 | `src/settings.js` | The settings file and where things are kept in local storage |
-| `src/harness.js` | The harness without its page: `press` of §6.3, the key table carried out, settings, layouts and dictionary fed to the session, the published state |
+| `src/harness.js` | The harness without its page: `press` of §6.3, the key table carried out, settings, layouts, dictionary and what was learned fed to the session, the published state |
 | `src/app.js`, `index.html`, `style.css` | The page: the browser's keys in, the model mirrored into a `<textarea>`, the marked text, the menu, the state panel |
 | `src/settings-ui.js` | The settings dialog, which holds the shared [settings page](../../settings/README.md), and the onboarding |
 | `src/settings-host.js` | This harness as the page's host: the folder is local storage, and the engine is the page's own |
@@ -86,6 +86,7 @@ A new install has no layout and no profile, and gets the onboarding (§8.3).
 | `bada.settings` | The settings file, as text |
 | `bada.layouts` | The user's layouts, `{id: layout}`. Each is fed with a `layout` event before the settings |
 | `bada.dictionary` | The user dictionary, as text, fed with a `dictionary` event |
+| `bada.learned` | What was learned from the user's choices (`learned.json`, §8.4), fed with a `learned` event after the dictionary. Rewritten after each reply that has `learned`; the Settings dialog's *Forget what bada learned* removes it and sends `{"type": "learned", "value": null}` |
 | `bada.web.last` | The mode and profile the page was left in (ids, never indexes) |
 | `bada.web.seen` | The preset of the language keys the page has seen |
 | `bada.web.layout-draft` | The layout being edited in the layout editor, as text |

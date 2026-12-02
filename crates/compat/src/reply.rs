@@ -194,6 +194,10 @@ pub struct Reply {
     pub staged: String,
     pub ask: Option<Ask>,
     pub dir: Dir,
+    /// Only in a reply to an event that made the engine learn (§8.4): everything the session has
+    /// learned now, for the harness to store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learned: Option<Value>,
 }
 
 impl Default for Reply {
@@ -212,6 +216,7 @@ impl Default for Reply {
             staged: String::new(),
             ask: None,
             dir: Dir::Ltr,
+            learned: None,
         }
     }
 }
@@ -293,7 +298,7 @@ pub struct DictionarySummary {
     pub negative: usize,
 }
 
-/// The reply to a session event (§6.6): `settings`, `layout` or `dictionary`.
+/// The reply to a session event (§6.6): `settings`, `layout`, `dictionary` or `learned`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionReply {
@@ -308,12 +313,15 @@ pub struct SessionReply {
     pub layouts: Option<Vec<LayoutInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dictionary: Option<DictionarySummary>,
+    /// What the session has learned (§8.4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learned: Option<Value>,
     pub problems: Vec<Problem>,
 }
 
 impl Default for SessionReply {
     fn default() -> Self {
-        SessionReply { ok: true, error: None, settings: None, layouts: None, dictionary: None, problems: vec![] }
+        SessionReply { ok: true, error: None, settings: None, layouts: None, dictionary: None, learned: None, problems: vec![] }
     }
 }
 

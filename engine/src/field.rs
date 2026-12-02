@@ -147,6 +147,10 @@ pub struct Field {
     stuck: Option<String>,
     waiting: Option<Waiting>,
     held: Option<Held>,
+    /// What was learned by this event (§8.4), for its reply.
+    learned: Option<serde_json::Value>,
+    /// The layout of the top row the last key chose, while nothing else has happened since.
+    accepted: Option<String>,
 }
 
 fn in_script(hiragana: &str, to: Script) -> String {
@@ -198,6 +202,8 @@ impl Field {
             stuck: None,
             waiting: None,
             held: None,
+            learned: None,
+            accepted: None,
         }
     }
 
@@ -503,7 +509,7 @@ impl Field {
                 }
             }
             // The layout's weight, on everything it raised.
-            let weight = self.view.settings.weight(&profile, layout.id());
+            let weight = self.session.weight(&self.view.settings, &profile, layout.id());
             if weight != 1.0 {
                 entries[first..].iter_mut().for_each(|e| e.score *= weight);
             }
@@ -692,6 +698,32 @@ impl Field {
         out
     }
 
+    /// A choice (§8.4): the user commits what shows, or types on after picking a row. Learned, with
+    /// learning on, when the menu has rows of two layouts or more.
+    fn choose(&mut self) {
+        self.accepted = None;
+        if !self.view.settings.henkan.learn || self.mode != Mode::Henkan || self.index < 0 || self.over.is_some() {
+            return;
+        }
+        let (Some(profile), Some(top)) = (self.profile.clone(), self.entries.first().and_then(|e| e.layout.clone())) else {
+            return;
+        };
+        let Some(chosen) = self.entry().and_then(|e| e.layout.clone()) else { return };
+        let mut shown = vec![top];
+        for layout in self.entries.iter().filter_map(|e| e.layout.as_ref()) {
+            if !shown.contains(layout) {
+                shown.push(layout.clone());
+            }
+        }
+        if shown.len() < 2 {
+            return;
+        }
+        self.learned = Some(self.session.choice(&profile, &shown, &chosen));
+        if chosen == shown[0] {
+            self.accepted = Some(chosen);
+        }
+    }
+
     fn commit_then_pass(&mut self) -> Reply {
         let commit = self.take_shown();
         self.finish(commit, false)
@@ -709,11 +741,20 @@ impl Field {
         if self.orphan && self.mode == Mode::Henkan {
             return Err(Error::new(code::NO_PROFILE, "this field's profile was removed: it needs a select"));
         }
+        // Backspace as the next key after a choice of the top row, with nothing staged (§8.4).
+        let accepted = self.accepted.take();
+        let plain = !(event.mods.shift || event.mods.alt || event.mods.ctrl || event.mods.meta);
+        if let (Some(layout), Some(profile)) = (&accepted, &self.profile) {
+            if event.key() == Key::Backspace && plain && !self.has_staged() && self.mode == Mode::Henkan {
+                self.learned = Some(self.session.regret(profile, layout));
+            }
+        }
         let mut out = match self.mode {
             Mode::Muhenkan => self.key_muhenkan(event),
             Mode::Henkan => self.key_henkan(event),
         };
         out.commit.insert_str(0, &carried);
+        out.learned = self.learned.take();
         Ok(out)
     }
 
@@ -813,6 +854,7 @@ impl Field {
                 return self.finish(String::new(), true);
             }
             Key::Enter if m.shift && staged => {
+                self.choose();
                 let commit = self.take_shown();
                 return self.finish(commit, true);
             }
@@ -823,6 +865,7 @@ impl Field {
                 return self.finish(String::new(), true);
             }
             Key::Space if m.alt => {
+                self.choose();
                 let commit = format!("{}\u{3000}", self.take_shown());
                 return self.finish(commit, true);
             }
@@ -839,6 +882,7 @@ impl Field {
             _ => {}
         }
         if !key.is_typing() {
+            self.choose();
             return self.commit_then_pass();
         }
         // A layout whose text ends the word (§7.5.4): the character commits what shows, then is typed.
@@ -855,6 +899,9 @@ impl Field {
                     self.presses.pop();
                     self.recompute();
                 }
+                if self.has_staged() {
+                    self.choose();
+                }
                 let mut commit = if self.has_staged() { self.take_shown() } else { String::new() };
                 commit.push_str(&text);
                 return self.finish(commit, true);
@@ -863,6 +910,7 @@ impl Field {
         if self.over.is_some() || candidates.iter().any(|l| l.takes(press)) {
             // A row picked in the menu is fixed by typing on: the new key starts after it.
             if self.chosen.is_some() {
+                self.choose();
                 self.fix();
             }
             self.presses.push(press);
@@ -870,6 +918,7 @@ impl Field {
             return self.finish(String::new(), true);
         }
         // No layout has a slot for it. An empty slot types nothing; ⌥ + a key is the app's.
+        self.choose();
         let commit = self.take_shown();
         self.finish(commit, !m.alt)
     }
@@ -911,6 +960,7 @@ impl Field {
     }
 
     pub fn select(&mut self, mode: Mode, profile: Option<&str>) -> Result<Reply, Error> {
+        self.accepted = None;
         let carried = self.sync();
         if let Some(id) = profile {
             if self.view.settings.profile(id).is_none() {
@@ -934,6 +984,7 @@ impl Field {
     }
 
     pub fn flush(&mut self, _cause: Cause) -> Reply {
+        self.accepted = None;
         let mut commit = self.sync();
         commit.push_str(&self.staged());
         self.held = None;
@@ -942,6 +993,7 @@ impl Field {
     }
 
     pub fn reset(&mut self) -> Reply {
+        self.accepted = None;
         self.view = self.session.view();
         self.held = None;
         self.waiting = None;
@@ -950,6 +1002,7 @@ impl Field {
     }
 
     pub fn action(&mut self, name: &str) -> Result<Reply, Error> {
+        self.accepted = None;
         let carried = self.sync();
         let mut out = match name {
             "menu.next" | "menu.prev" => {
@@ -1027,6 +1080,7 @@ impl Field {
     }
 
     pub fn pick(&mut self, row: usize) -> Result<Reply, Error> {
+        self.accepted = None;
         let carried = self.sync();
         let bad = || Error::at(code::BAD_ROW, "row", format!("the menu has no row {row}"));
         if let Some(h) = &mut self.held {

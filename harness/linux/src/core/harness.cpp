@@ -89,6 +89,12 @@ void Session::Validate() {
     if (!profiles().empty()) notice_.clear();
 }
 
+void Session::Learned(const Reply& reply) {
+    const json::Value* learned = reply.raw.Get("learned");
+    if (!learned || !learned->IsObject()) return;
+    if (!folder_.WriteLearned(*learned)) Log("learned.json: can't be written in " + folder_.dir().string());
+}
+
 void Session::Onboard() {
     // §8.3: with no profile, a key that would enter henkan doesn't. The shared settings page will
     // open here; until it exists, the user is told where to write a profile.
@@ -103,8 +109,12 @@ Context::Context(Session& session) : session_(session), engine_(*session.engine_
 
 Reply Context::Send(const std::string& event_json, HostField& field) {
     const Reply first = ParseReply(engine_.Send(event_json));
-    const Reply shown =
-        Apply(first, field, [this](const std::string& answer) { return ParseReply(engine_.Send(answer)); });
+    session_.Learned(first);
+    const Reply shown = Apply(first, field, [this](const std::string& answer) {
+        Reply r = ParseReply(engine_.Send(answer));
+        session_.Learned(r);
+        return r;
+    });
     if (shown.ok) last_ = shown;
     else if (shown.error_code == "panic") last_ = Reply{};  // the engine reset itself: nothing shows
     return first;

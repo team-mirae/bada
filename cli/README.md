@@ -32,7 +32,8 @@ question. A change is checked as the page's host checks it and written only when
 | `bada keys list` \| `bind <key> <action>… [--when henkan\|muhenkan]` \| `unbind <key> [--when …]` \| `available` | The key table (§9). `bind` replaces the binding on that key and `when`. `available` is what the running harness detects |
 | `bada layout list` \| `show <id>` \| `add <file>` \| `set <id> <path> <json>` \| `remove <id>` \| `reset <id>` \| `copy <id> <new-id>` \| `validate <file>` \| `missing <id>` | Layouts (§7). A change to a stock layout needs `--modify-stock`, and says why without it (§7.7) |
 | `bada dict show` \| `add <word> [--negative] [--language …]` \| `remove <word>` \| `import <file>` | The user dictionary (§11). A word is on one side: adding it to one takes it off the other |
-| `bada type [--profile <id>] "<keys>"` | Types on the engine with no text field, with the folder's settings, layouts and dictionary, and prints the text, what is staged (`[…]`) and the menu. Without `--profile`, in muhenkan |
+| `bada learned show` \| `forget` | What was learned from the user's choices (§8.4): each profile's counts, and the weight they make for each layout. `forget` deletes `learned.json`; the input method forgets when it sees the file go. Learning itself is `bada settings set engine.henkan.learn true` |
+| `bada type [--profile <id>] "<keys>"` | Types on the engine with no text field, with the folder's settings, layouts, dictionary and what was learned, and prints the text, what is staged (`[…]`) and the menu. Without `--profile`, in muhenkan |
 | `bada state` | The published state (§6.7), or `null` |
 | `bada schema settings` \| `layout` \| `keys` | The JSON Schemas |
 
@@ -92,7 +93,7 @@ prints the `sudo` command.
 |---|---|
 | `src/main.rs` | The commands |
 | `src/server.rs` | The server, and the host's interface |
-| `src/folder.rs` | The folder: its files, a write, a removal, an undo, the history |
+| `src/folder.rs` | The folder: its files, a write, a removal, an undo, the history. `learned.json` is only read and removed: the input method writes it |
 | `src/check.rs` | What is wrong with a settings file, a layout or a dictionary, by the engine |
 | `src/keys.rs` | What is wrong with `keys` |
 | `src/state.rs` | The published state, read |
