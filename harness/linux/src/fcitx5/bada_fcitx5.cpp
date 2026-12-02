@@ -532,22 +532,26 @@ private:
             if (!k.connected && !k.paired) continue;
             if (tide_actions_.empty()) add("", nullptr);
             const std::string id = k.translator;
-            if (k.connected) {
+            // While a forget is pending, pairing waits for it: the menu offers its cancel (§3).
+            if (k.connected && !k.forgetting) {
                 add("Pair Keyboard (" + k.name + ")\xE2\x80\xA6", [this, id] { tide_->Pair(id); });
+            }
+            if (k.connected) {
                 add("Erase All Pairings on " + k.name + "\xE2\x80\xA6", [this, id] { tide_->UnpairAll(id); });
             }
-            if (k.paired) add("Forget " + k.name, [this, id] { tide_->Forget(id); });
+            if (k.forgetting) add("Cancel Forgetting " + k.name, [this, id] { tide_->CancelForget(id); });
+            else if (k.paired) add("Forget " + k.name, [this, id] { tide_->Forget(id); });
         }
     }
 
-    // A pairing's message: a notification, which the next one replaces; the input panel's aux text
-    // where Fcitx5 has no notifications.
+    // A pairing's or a forget's message: a notification, which the next one replaces; the input
+    // panel's aux text where Fcitx5 has no notifications.
     void TideSay(const std::string& message, bool done) {
         BADA_INFO() << message;
         if (auto* n = notifications()) {
             tide_note_ = n->call<fcitx::INotifications::sendNotification>(
-                "bada", tide_note_, "input-keyboard", done ? "bada: keyboard pairing" : "bada: confirm on the keyboard",
-                message, std::vector<std::string>{}, done ? 10000 : 60000, nullptr, nullptr);
+                "bada", tide_note_, "input-keyboard", "bada: keyboard pairing", message, std::vector<std::string>{},
+                done ? 10000 : 60000, nullptr, nullptr);
             return;
         }
         fcitx::InputContext* ic = instance_->mostRecentInputContext();

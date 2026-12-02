@@ -148,6 +148,7 @@ struct TideHub::Client {
     int fd = -1;
     std::string buffer;
     std::string translator;  // the keyboard whose messages it hears, once it asked
+    std::string what;        // what it asked: pair, erase, forget or cancel
     bool asked = false;
     bool closed = false;
     std::uint64_t since = 0;
@@ -241,6 +242,10 @@ bool TideHub::LoadTranslators() {
     }
     translators_ = std::move(found);
     problems_ = std::move(problems);
+    // A translator turned off takes its pending forget with it: the key stays (§3, §11).
+    for (auto it = forgetting_.begin(); it != forgetting_.end();) {
+        it = Pairable(it->first) ? std::next(it) : forgetting_.erase(it);
+    }
     return true;
 }
 
@@ -263,6 +268,17 @@ void TideHub::Scan() {
         if (t.major == 2 && tide::LoadKey(keys_dir_, t.id)) stored_.insert(t.id);
     }
     for (auto& d : devices_) LoadKeys(*d->link);
+    // A pending forget whose key another program removed has nothing left to do.
+    for (auto it = forgetting_.begin(); it != forgetting_.end();) {
+        if (stored_.count(it->first)) {
+            ++it;
+            continue;
+        }
+        const std::string id = it->first;
+        it = forgetting_.erase(it);
+        SayForgetEnd(id, "bada no longer has a key for " + KeyboardName(id) + " (it was removed): nothing to forget.", true,
+                     false);
+    }
     std::set<std::string> present;
     std::error_code ec;
     if (!translators_.empty()) {
@@ -321,6 +337,10 @@ void TideHub::Scan() {
             d->report_size = static_cast<size_t>(t.match.report_size);
             d->link = std::make_unique<tide::Link>(std::move(group), options_.random);
             LoadKeys(*d->link);
+            // A forget that waited for the keyboard goes on with it (§3).
+            for (const tide::Translator& g : d->link->group()) {
+                if (forgetting_.count(g.id)) d->link->Forget(Now(), g.id);
+            }
             Device* raw = d.get();
             d->sender = std::thread([raw] {
                 std::vector<std::uint8_t> out;
@@ -422,10 +442,11 @@ std::set<std::string> TideHub::RunningPrograms() const {
 // hellos, renewals. The running programs are read every tick, so before every hello too (§7).
 void TideHub::Tick() {
     const std::uint64_t now = Now();
+    // Closed here, dropped by Dispatch: Tick also runs inside a client's request (Forget,
+    // CancelForget), which must not free that client.
     for (auto& c : clients_) {
         if (!c->asked && now - c->since >= kRequestWaitMs) c->closed = true;
     }
-    DropClients(false);
     if (now - last_scan_ >= kScanMs) {
         const size_t before = devices_.size();
         Scan();
@@ -456,6 +477,7 @@ void TideHub::Tick() {
         if (const auto result = link.TakePairResult()) Finished(*d, *result);
         if (const auto forgotten = link.TakeForgotten()) Forgotten(*forgotten);
     }
+    TellForgets();
     PublishStatus();
 }
 
@@ -588,8 +610,9 @@ std::vector<TideHub::Keyboard> TideHub::Keyboards() const {
             const tide::Translator* p = d->link->Pairable();
             if (!p || p->id != t.id) continue;
             k.connected = true;
-            k.busy = k.busy || d->link->pairing() || d->link->forgetting();
+            k.busy = k.busy || d->link->pairing();
         }
+        k.forgetting = forgetting_.count(t.id) > 0;
         out.push_back(std::move(k));
     }
     return out;
@@ -612,6 +635,13 @@ void TideHub::StartPair(const std::string& translator, bool erase) {
     }
     if (!device) {
         Say(translator, name + " isn't connected.", true);
+        return;
+    }
+    if (!erase && forgetting_.count(translator)) {
+        // Told to the menu's user only: the command lines that follow the forget hear its end.
+        const std::string message = name + " is being forgotten: cancel the forget first, then pair.";
+        Log(message);
+        if (options_.pairing) options_.pairing(message, true);
         return;
     }
     if (device->link->pairing()) {
@@ -675,31 +705,113 @@ void TideHub::Finished(Device& d, const tide::Link::PairResult& r) {
     PublishStatus();
 }
 
+// §3: the key stays until the keyboard freed its slot (or can't free one); until then the forget is
+// pending, and the user is told why it waits.
 void TideHub::Forget(const std::string& translator) {
     const std::string name = KeyboardName(translator);
-    std::string error;
-    if (!tide::ForgetKey(keys_dir_, translator, &error)) {
-        Say(translator, "bada couldn't forget its key for " + name + ": " + error, true);
+    const tide::Translator* t = Pairable(translator);
+    if (!t || !stored_.count(translator)) {
+        Say(translator, "bada has no key for " + name + ": nothing to forget.", true, true);
         return;
     }
-    stored_.erase(translator);
-    // §3: a keyboard that can frees bada's slot first (unpair); the link drops the key after.
-    bool freeing = false;
-    const std::uint64_t now = Now();
-    for (auto& d : devices_) freeing = d->link->Forget(now, translator) || freeing;
-    // Where the keyboard is asked, what it did is said when the link is done (Forgotten).
-    if (!freeing) {
-        Say(translator, "bada forgot its key for " + name + ". The keyboard keeps the slot until Erase All Pairings.", true,
+    if (forgetting_.count(translator)) return;  // pending already: it goes on
+    if (!t->unpair_send) {
+        // Freeing one slot is impossible with this translator: the key goes now.
+        std::string error;
+        if (!tide::ForgetKey(keys_dir_, translator, &error)) {
+            Say(translator, "bada couldn't forget its key for " + name + ": " + error, true);
+            return;
+        }
+        stored_.erase(translator);
+        for (auto& d : devices_) d->link->SetKey(translator, std::nullopt);
+        Say(translator, "bada forgot its key for " + name + ". The keyboard keeps its slot until Erase All Pairings.", true,
             true);
+        PublishStatus();
+        return;
     }
+    forgetting_[translator] = "";
+    Say(translator, "Freeing bada's slot on " + name + "\xE2\x80\xA6", false);
+    const std::uint64_t now = Now();
+    for (auto& d : devices_) d->link->Forget(now, translator);
     Tick();
 }
 
+void TideHub::CancelForget(const std::string& translator) {
+    if (!forgetting_.erase(translator)) return;
+    for (auto& d : devices_) {
+        if (d->link->forgetting() && d->link->forgetting_translator() == translator) d->link->CancelForget();
+    }
+    SayForgetEnd(translator,
+                 "Forgetting " + KeyboardName(translator) + " is cancelled: bada keeps its key, and the keyboard stays paired.",
+                 false, true);
+    Tick();
+}
+
+// A link ended a forget: the key's file goes, and every other link drops the key.
 void TideHub::Forgotten(const tide::Link::Forgotten& f) {
+    using How = tide::Link::Forgotten::How;
     const std::string name = KeyboardName(f.translator);
-    if (f.freed) Say(f.translator, "bada forgot its key for " + name + ", and the keyboard freed its slot.", true, true);
-    else Say(f.translator, "bada forgot its key for " + name + ". The keyboard keeps the slot until Erase All Pairings.", true, true);
+    std::string error;
+    tide::ForgetKey(keys_dir_, f.translator, &error);
+    stored_.erase(f.translator);
+    for (auto& d : devices_) d->link->SetKey(f.translator, std::nullopt);
+    const bool pending = forgetting_.erase(f.translator) > 0;
+    std::string message = "bada forgot its key for " + name;
+    switch (f.how) {
+        case How::kFreed: message += ", and the keyboard freed its slot."; break;
+        case How::kNotHeld: message += ". The keyboard no longer had it: there was no slot to free."; break;
+        case How::kImpossible: message += ". The keyboard can't free one slot: it keeps it until Erase All Pairings."; break;
+    }
+    if (!error.empty()) message += " (Its file couldn't be deleted: " + error + ".)";
+    if (pending) SayForgetEnd(f.translator, message, true, false);
+    else Log(message);
     PublishStatus();
+}
+
+// Why each pending forget waits: told once for each reason (§3).
+void TideHub::TellForgets() {
+    using Kind = tide::Link::ForgetWait::Kind;
+    for (auto& [id, told] : forgetting_) {
+        const std::string name = KeyboardName(id);
+        bool linked = false;
+        std::optional<tide::Link::ForgetWait> wait;
+        for (const auto& d : devices_) {
+            if (!d->link->forgetting() || d->link->forgetting_translator() != id) continue;
+            linked = true;
+            if (!wait) wait = d->link->Waiting();
+        }
+        std::string why;
+        if (!linked) {
+            why = name + " isn't connected. Connect it to free its slot.";
+        } else if (wait) {
+            switch (wait->kind) {
+                case Kind::kConflict: why = wait->detail + " is running. Quit it to free the keyboard's slot."; break;
+                case Kind::kBlocked:
+                    why = "the keyboard refuses bada-tide for now (another program used its channel, or tide is off in its "
+                          "current mode). bada tries again by itself.";
+                    break;
+                case Kind::kSilent: why = "the keyboard doesn't answer. bada tries again by itself."; break;
+                case Kind::kPairing: why = "a pairing or an erase runs on the keyboard."; break;
+                case Kind::kOtherMajor: why = "the keyboard doesn't speak bada-tide 2 now. bada tries again by itself."; break;
+                case Kind::kAnswered: why = "the keyboard answered " + wait->detail + ". bada tries again in a minute."; break;
+            }
+        }
+        if (why.empty() || why == told) continue;
+        told = why;
+        Say(id,
+            "Forget is waiting: " + why +
+                " Until then bada keeps the key and doesn't use it. If bada stops first, the keyboard stays paired.",
+            false);
+    }
+}
+
+void TideHub::SayForgetEnd(const std::string& translator, const std::string& message, bool forget_ok, bool cancel_ok) {
+    Log(message);
+    if (options_.pairing) options_.pairing(message, true);
+    for (auto& c : clients_) {
+        if (!c->asked || c->closed || c->translator != translator) continue;
+        Tell(*c, message, true, c->what == "cancel" ? cancel_ok : c->what == "forget" ? forget_ok : true);
+    }
 }
 
 
@@ -795,22 +907,28 @@ void TideHub::Request(Client& c, const std::string& line) {
     c.asked = true;
     const std::optional<json::Value> request = json::Parse(line);
     const std::string what = request && request->IsObject() ? request->GetString("do") : "";
-    if (what != "pair" && what != "erase" && what != "forget") {
-        Tell(c, "bada can't read the request: it takes {\"do\": \"pair\" | \"erase\" | \"forget\", \"translator\": \"<id>\"}.",
+    if (what != "pair" && what != "erase" && what != "forget" && what != "cancel") {
+        Tell(c,
+             "bada can't read the request: it takes {\"do\": \"pair\" | \"erase\" | \"forget\" | \"cancel\", "
+             "\"translator\": \"<id>\"}.",
              true, false);
         return;
     }
-    const bool forget = what == "forget";
+    const bool forget = what == "forget", cancel = what == "cancel";
     std::string translator = request->GetString("translator");
     if (translator.empty()) {
-        // pair and erase: the one connected keyboard that can be paired; forget: the one bada has a key for.
+        // pair and erase: the one connected keyboard that can be paired; forget: the one bada has a
+        // key for; cancel: the one whose forget is pending.
         std::vector<std::string> found;
         for (const Keyboard& k : Keyboards()) {
-            if (forget ? k.paired : k.connected) found.push_back(k.translator);
+            if (cancel ? k.forgetting : forget ? k.paired : k.connected) found.push_back(k.translator);
         }
         if (found.empty()) {
-            Tell(c, forget ? "bada has no key for any keyboard." : "No keyboard that can be paired is connected.", true,
-                 false);
+            Tell(c,
+                 cancel   ? "No forget is waiting."
+                 : forget ? "bada has no key for any keyboard."
+                          : "No keyboard that can be paired is connected.",
+                 true, false);
             return;
         }
         if (found.size() > 1) {
@@ -825,11 +943,28 @@ void TideHub::Request(Client& c, const std::string& line) {
         Tell(c, "bada has no key for " + KeyboardName(translator) + ": nothing to forget.", true, true);
         return;
     }
+    if (what == "pair" && forgetting_.count(translator)) {
+        Tell(c, KeyboardName(translator) + " is being forgotten: cancel the forget first, then pair.", true, false);
+        return;
+    }
+    if (cancel && !forgetting_.count(translator)) {
+        Tell(c, "No forget of " + KeyboardName(translator) + " is waiting: nothing to cancel.", true, false);
+        return;
+    }
     c.translator = translator;
+    c.what = what;
     Log("the command line asks to " + what + " " + translator);
+    if (forget && forgetting_.count(translator)) {
+        // Pending already: this request follows it to its end, from what the user was last told.
+        const std::string& told = forgetting_.at(translator);
+        Tell(c, told.empty() ? "Freeing bada's slot on " + KeyboardName(translator) + "\xE2\x80\xA6" : "Forget is waiting: " + told,
+             false, false);
+        return;
+    }
     if (what == "pair") Pair(translator);
     else if (what == "erase") UnpairAll(translator);
-    else Forget(translator);
+    else if (forget) Forget(translator);
+    else CancelForget(translator);
 }
 
 // One JSON line; the last one closes the connection.

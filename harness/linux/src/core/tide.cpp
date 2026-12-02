@@ -123,7 +123,6 @@ constexpr std::uint64_t kQuietMs = 2000;     // a link that hears nothing for th
 constexpr std::uint64_t kAgainMs = 60000;    // unsupported, silent, an error: tried again after a minute
 constexpr std::uint64_t kPairEveryMs = 500;  // pair and unpair_all, again while presence is needed (§3)
 constexpr std::uint64_t kPairForMs = 60000;  // and for this long
-constexpr std::uint64_t kForgetForMs = 5000; // Forget this keyboard waits this long for unpair's answer (§3)
 
 }  // namespace
 
@@ -713,6 +712,10 @@ void Link::Begin() {
         return;
     }
     current_ = c.front();
+    // A pending forget tries its own translator first (§3).
+    for (size_t i : c) {
+        if (forget_ && group_[i].id == forget_->translator) current_ = i;
+    }
     phase_ = Phase::kConnecting;
 }
 
@@ -726,10 +729,8 @@ void Link::HelloNow() {
 // of rest, as `phase` (unpaired instead when a major-2 translator lacks a key the keyboard knows),
 // then again from the top.
 void Link::Fail(std::uint64_t now, Phase phase, const std::string& why) {
-    if (forget_) {
-        Drop(why + "; the keyboard keeps the slot until Erase All Pairings", false);
-        return;
-    }
+    // Why a pending forget's translator was left, while another of the group is tried (§3, §5).
+    if (forget_ && translator().id == forget_->translator) forget_left_ = phase;
     LoseLease();
     const std::vector<size_t> c = Candidates();
     // The group's order is the order to try in: the next is the first after this one.
@@ -756,10 +757,6 @@ void Link::Fail(std::uint64_t now, Phase phase, const std::string& why) {
 }
 
 void Link::Blocked(std::uint64_t now, const std::string& what) {
-    if (forget_) {
-        Drop(what + " answered blocked; the keyboard keeps the slot until Erase All Pairings", false);
-        return;
-    }
     LoseLease();
     phase_ = Phase::kBlocked;
     retry_at_ = now + static_cast<std::uint64_t>(translator().retry_ms);
@@ -813,16 +810,23 @@ std::set<std::string> Link::WantedTake(const Host& host) const {
 }
 
 void Link::SetKey(const std::string& id, std::optional<PairKey> key) {
-    if (forget_) {
-        // The key being forgotten goes when the forget ends; another key waits for it too.
-        if (forget_->translator == id && !key) return;
-        if (forget_->translator != id) {
-            if (key) keys_[id] = *key;
-            else keys_.erase(id);
+    if (forget_ && forget_->translator == id) {
+        // The key went elsewhere (another keyboard of the model ended the forget, or the file was
+        // removed): nothing is left to forget here.
+        if (!key) forget_.reset();
+        // A key that changed while it waits is the one to forget now; the same key changes nothing.
+        else if (keys_.count(id) && keys_.at(id) == *key) return;
+        else {
+            keys_[id] = *key;
             rejected_.erase(id);
             return;
         }
-        forget_.reset();  // paired again meanwhile: nothing to forget
+    } else if (forget_) {
+        // Another translator's key waits for the forget too.
+        if (key) keys_[id] = *key;
+        else keys_.erase(id);
+        rejected_.erase(id);
+        return;
     }
     const auto it = keys_.find(id);
     if (key ? it != keys_.end() && it->second == *key : it == keys_.end()) return;
@@ -842,14 +846,8 @@ void Link::SetKey(const std::string& id, std::optional<PairKey> key) {
 bool Link::StartPair(std::uint64_t now, bool erase) {
     const Translator* t = Pairable();
     if (!t || !random_ || pair_ || phase_ == Phase::kConflict) return false;
-    if (forget_) {
-        // The user pairs before the keyboard answered unpair: the key goes now.
-        const std::string id = forget_->translator;
-        forget_.reset();
-        keys_.erase(id);
-        rejected_.erase(id);
-        forgotten_ = Forgotten{id, false};
-    }
+    // Pairing waits for a pending forget (cancel it first); erasing may run, and ends it (§3).
+    if (forget_ && !erase) return false;
     PairRun run;
     run.erase = erase;
     run.started = now;
@@ -888,29 +886,34 @@ std::optional<Link::PairResult> Link::TakePairResult() {
     return out;
 }
 
-bool Link::Forget(std::uint64_t now, const std::string& id) {
-    if (!keys_.count(id)) return false;
-    const auto t = std::find_if(group_.begin(), group_.end(), [&](const Translator& g) {
-        return g.id == id && g.major == 2 && g.unpair_send.has_value();
-    });
-    if (t == group_.end() || pair_ || forget_ || rejected_.count(id) || !random_ || phase_ == Phase::kConflict) {
-        SetKey(id, std::nullopt);
-        return false;
+void Link::Forget(std::uint64_t, const std::string& id) {
+    if (!keys_.count(id) || (forget_ && forget_->translator == id)) return;
+    const auto t = std::find_if(group_.begin(), group_.end(), [&](const Translator& g) { return g.id == id && g.major == 2; });
+    if (t == group_.end() || forget_) return;
+    forget_ = ForgetRun{id};
+    if (!t->unpair_send) {
+        EndForget(Forgotten::How::kImpossible, "the translator has no unpair; the keyboard keeps the slot until Erase All Pairings");
+        return;
     }
-    // A session of its own, whose auth is unpair (§3): the key stays until it ends.
-    LoseLease();
-    current_ = static_cast<size_t>(t - group_.begin());
-    phase_ = Phase::kConnecting;
-    unanswered_ = 0;
-    slot_try_ = 0;
-    last_sent_at_.reset();
-    forget_ = ForgetRun{id, now};
+    if (rejected_.count(id)) {
+        EndForget(Forgotten::How::kNotHeld, "no slot of the keyboard holds bada's key; nothing to free");
+        return;
+    }
     Note("freeing bada's slot on the keyboard");
-    return true;
+    // A session of its own, whose auth is unpair (§3): the key stays until it ends. A pairing that
+    // runs goes first; a conflict holds it (Tick).
+    if (!pair_ && phase_ != Phase::kConflict) Begin();
+}
+
+void Link::CancelForget() {
+    if (!forget_) return;
+    forget_.reset();
+    Note("forget cancelled: the key is used again");
+    if (!pair_ && phase_ != Phase::kConflict) Begin();
 }
 
 // Forget this keyboard ends: the key goes, and the link starts again without it.
-void Link::Drop(const std::string& why, bool freed) {
+void Link::EndForget(Forgotten::How how, const std::string& why) {
     const std::string id = forget_->translator;
     forget_.reset();
     if (const auto k = keys_.find(id); k != keys_.end()) {
@@ -918,15 +921,37 @@ void Link::Drop(const std::string& why, bool freed) {
         keys_.erase(k);
     }
     rejected_.erase(id);
-    forgotten_ = Forgotten{id, freed};
+    forgotten_ = Forgotten{how, id};
     Note(why);
-    Begin();
+    if (!pair_ && phase_ != Phase::kConflict) Begin();
 }
 
 std::optional<Link::Forgotten> Link::TakeForgotten() {
     std::optional<Forgotten> out;
     out.swap(forgotten_);
     return out;
+}
+
+std::optional<Link::ForgetWait> Link::Waiting() const {
+    using Kind = ForgetWait::Kind;
+    if (!forget_) return std::nullopt;
+    if (pair_) return ForgetWait{Kind::kPairing, {}};
+    switch (phase_) {
+        case Phase::kConflict: return ForgetWait{Kind::kConflict, conflict_name_};
+        case Phase::kBlocked: return ForgetWait{Kind::kBlocked, {}};
+        case Phase::kSilent: return ForgetWait{Kind::kSilent, {}};
+        case Phase::kUnsupported: return ForgetWait{Kind::kOtherMajor, {}};
+        case Phase::kError: return ForgetWait{Kind::kAnswered, error_status_};
+        case Phase::kConnecting:
+        case Phase::kHeld:
+            if (translator().id == forget_->translator) return std::nullopt;
+            if (forget_left_ == Phase::kSilent) return ForgetWait{Kind::kSilent, {}};
+            if (forget_left_ == Phase::kError) return ForgetWait{Kind::kAnswered, error_status_};
+            return ForgetWait{Kind::kOtherMajor, {}};
+        case Phase::kUnpaired:
+        case Phase::kPairing: return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 std::optional<Bytes> Link::PairTick(std::uint64_t now) {
@@ -947,9 +972,6 @@ std::optional<Bytes> Link::PairTick(std::uint64_t now) {
 
 std::optional<Bytes> Link::Tick(std::uint64_t now, const Translator::Conflict* conflict, const Host& host) {
     Expire(now);
-    if (forget_ && now - forget_->started >= kForgetForMs) {
-        Drop("no answer to unpair; the keyboard keeps the slot until Erase All Pairings", false);
-    }
     // §7: a conflicting program runs: no hello, no renewal (the lease runs out by itself).
     if (conflict) {
         if (pair_) {
@@ -960,6 +982,7 @@ std::optional<Bytes> Link::Tick(std::uint64_t now, const Translator::Conflict* c
             LoseLease();
             phase_ = Phase::kConflict;
             conflict_ = conflict->id;
+            conflict_name_ = conflict->name;
             Note(conflict->name + " is running; link paused");
         }
         return std::nullopt;
@@ -1002,22 +1025,31 @@ std::optional<Bytes> Link::Tick(std::uint64_t now, const Translator::Conflict* c
 std::optional<Bytes> Link::Connect(std::uint64_t now, const Host& host) {
     const auto sent_since = [&](std::uint64_t ms) { return !last_sent_at_ || now - *last_sent_at_ >= ms; };
     if (V2() && step_ == Step::kSession) return Renew(now, host);
-    if (V2() && step_ == Step::kAuth && forget_) {
-        // Forget this keyboard: unpair instead of auth, once; its answer, or the 5 s, ends it.
-        if (auth_sent_) return std::nullopt;
-        if (!features_.count("unpair")) {
-            Drop("the keyboard can't unpair one key; it keeps the slot until Erase All Pairings", false);
-            return std::nullopt;
+    if (V2() && step_ == Step::kAuth && forget_ && forget_->translator == translator().id) {
+        // Forget this keyboard (§3): unpair instead of auth, with the slot being tried. An unpair
+        // with no answer within a second: hello again.
+        if (auth_sent_) {
+            if (std::none_of(outstanding_.begin(), outstanding_.end(),
+                             [](const Request& r) { return r.kind == Incoming::Kind::kUnpair; })) {
+                step_ = Step::kHello;
+            } else {
+                return std::nullopt;
+            }
+        } else {
+            if (!features_.count("unpair")) {
+                EndForget(Forgotten::How::kImpossible, "the keyboard can't unpair one key; it keeps the slot until Erase All Pairings");
+                return std::nullopt;
+            }
+            const Translator& t = translator();
+            const PairKey& k = keys_.at(t.id);
+            const crypto::Digest tag = crypto::Hmac(k.key, {Text("tide-unpair"), nk_, nh_});
+            Bytes r = t.Unpair(Slot(), Cut(tag, 16));
+            if (r.empty()) return std::nullopt;
+            auth_sent_ = true;
+            outstanding_.push_back({Incoming::Kind::kUnpair, now, 0, {}});
+            last_sent_at_ = now;
+            return r;
         }
-        const Translator& t = translator();
-        const PairKey& k = keys_.at(t.id);
-        const crypto::Digest tag = crypto::Hmac(k.key, {Text("tide-unpair"), nk_, nh_});
-        Bytes r = t.Unpair(k.slot, Cut(tag, 16));
-        if (r.empty()) return std::nullopt;
-        auth_sent_ = true;
-        outstanding_.push_back({Incoming::Kind::kUnpair, now, 0, {}});
-        last_sent_at_ = now;
-        return r;
     }
     if (V2() && step_ == Step::kAuth) {
         if (auth_sent_) {
@@ -1041,9 +1073,9 @@ std::optional<Bytes> Link::Connect(std::uint64_t now, const Host& host) {
         }
     }
     // hello, again every second until it is answered; a keyboard that never answers (a stock
-    // firmware with the same ids) is left alone for a minute after five tries.
-    // While forgetting, the 5 s of Forget this keyboard decide instead.
-    if (unanswered_ >= 5 && !forget_) {
+    // firmware with the same ids) is left alone for a minute after five tries. A pending forget
+    // waits through it too (§3).
+    if (unanswered_ >= 5) {
         Fail(now, Phase::kSilent, "no answer to hello");
         if (phase_ != Phase::kConnecting) return std::nullopt;
     }
@@ -1197,7 +1229,10 @@ std::optional<Link::Key> Link::ReceivedV2(std::uint64_t now, Incoming in) {
             Heard(now);
             if (in.status == "blocked") Blocked(now, "hello");
             else if (in.status == "unsupported") Fail(now, Phase::kUnsupported, "the keyboard speaks another tide major");
-            else Fail(now, Phase::kError, "hello answered " + in.status);
+            else {
+                error_status_ = in.status;
+                Fail(now, Phase::kError, "hello answered " + in.status);
+            }
             return std::nullopt;
         }
         case Incoming::Kind::kAuth: {
@@ -1291,13 +1326,30 @@ std::optional<Link::Key> Link::ReceivedV2(std::uint64_t now, Incoming in) {
             return RunKey(in);
         }
         case Incoming::Kind::kUnpair: {
-            // Forget this keyboard (§3): whatever the answer, the key goes.
-            if (!forget_ || !Consume(in.kind, now)) return std::nullopt;
+            // Forget this keyboard (§3): the key goes only once the slot is free, or no slot holds it.
+            if (!forget_ || step_ != Step::kAuth || !Consume(in.kind, now)) return std::nullopt;
             Heard(now);
             if (in.status == "ok") {
-                Drop("slot " + std::to_string(keys_.at(forget_->translator).slot) + " freed on the keyboard", true);
+                EndForget(Forgotten::How::kFreed, "slot " + std::to_string(Slot()) + " freed on the keyboard");
+            } else if (in.status == "auth-failed" && foreign_hello_) {
+                HelloNow();  // someone else's hello replaced the challenge (§4)
+            } else if (in.status == "auth-failed") {
+                if (++slot_try_ >= static_cast<size_t>(t.security.slots)) {
+                    EndForget(Forgotten::How::kNotHeld, "no slot of the keyboard holds bada's key; nothing to free");
+                } else {
+                    HelloNow();  // the next slot
+                }
+            } else if (in.status == "no-session") {
+                HelloNow();
+            } else if (in.status == "blocked") {
+                Blocked(now, "unpair");
             } else {
-                Drop("unpair answered " + in.status + "; the keyboard keeps the slot until Erase All Pairings", false);
+                // The keyboard couldn't do it now: the forget waits, and tries again in a minute.
+                LoseLease();
+                phase_ = Phase::kError;
+                error_status_ = in.status;
+                retry_at_ = now + kAgainMs;
+                Note("unpair answered " + in.status + "; trying again in a minute");
             }
             return std::nullopt;
         }
@@ -1315,6 +1367,11 @@ std::optional<Link::Key> Link::ReceivedV2(std::uint64_t now, Incoming in) {
                 if (erase) {
                     keys_.erase(t.id);
                     Note("every pairing on the keyboard is erased");
+                    // Every slot is free: a pending forget is done too (§3).
+                    if (forget_) {
+                        forgotten_ = Forgotten{Forgotten::How::kFreed, forget_->translator};
+                        forget_.reset();
+                    }
                 } else {
                     pair_result_->key = key;
                     keys_[t.id] = key;
