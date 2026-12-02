@@ -524,6 +524,7 @@ int main(int argc, char** argv) {
     tide_options.key = TideKey;
     tide_options.changed = TideStatusChanged;
     tide_options.pairing = TideSay;
+    tide_options.requests = bada::TideHub::RequestsPath();
     std::unique_ptr<bada::TideHub> tide = std::make_unique<bada::TideHub>(std::move(tide_options));
     if (tide->fd() >= 0) {
         g_tide = tide.get();

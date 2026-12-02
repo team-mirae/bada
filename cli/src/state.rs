@@ -19,16 +19,21 @@ fn text(folder: &Folder) -> Option<String> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn text(_folder: &Folder) -> Option<String> {
-    // $XDG_RUNTIME_DIR/bada/state.json, or /tmp/bada-<uid>/state.json without one
-    // (harness/linux/src/common/publish.cpp).
+    std::fs::read_to_string(runtime_dir().join("state.json")).ok()
+}
+
+/// Where the Linux input method keeps what it publishes and the socket it takes requests on:
+/// `$XDG_RUNTIME_DIR/bada`, or `/tmp/bada-<uid>` without one (harness/linux/src/common/publish.cpp).
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn runtime_dir() -> std::path::PathBuf {
     unsafe extern "C" {
         fn getuid() -> u32;
     }
-    let dir = match std::env::var("XDG_RUNTIME_DIR").ok().filter(|dir| dir.starts_with('/')) {
+    match std::env::var("XDG_RUNTIME_DIR").ok().filter(|dir| dir.starts_with('/')) {
         Some(run) => std::path::PathBuf::from(run).join("bada"),
+        // SAFETY: getuid(2) takes nothing and can't fail.
         None => std::path::PathBuf::from("/tmp").join(format!("bada-{}", unsafe { getuid() })),
-    };
-    std::fs::read_to_string(dir.join("state.json")).ok()
+    }
 }
 
 #[cfg(windows)]

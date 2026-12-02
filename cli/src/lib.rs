@@ -3,7 +3,7 @@
 //! page (`settings/README.md`) on this machine.
 //!
 //! Every command of §10.2: `version`, `update`, `settings` (the page's host, and the file),
-//! `profile`, `keys`, `layout`, `dict`, `type`, `state` and `schema`.
+//! `profile`, `keys`, `layout`, `dict`, `type`, `state`, `tide` and `schema`.
 
 pub mod check;
 pub mod commands;
@@ -15,6 +15,7 @@ pub mod page;
 pub mod path;
 pub mod server;
 pub mod state;
+pub mod tide;
 pub mod typing;
 pub mod update;
 

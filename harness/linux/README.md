@@ -253,14 +253,22 @@ are spoken: 1, the open lease, and 2, paired sessions.
   `lib/udev/rules.d`) tags the keyboards of this repository's translators `uaccess`, so the user at
   the seat may open them; then `sudo udevadm control --reload && sudo udevadm trigger` or replug. A
   keyboard that matches and can't be opened is a `tide-no-access` warning in `harness.problems`.
-- **Pairing** (major 2, bada-tide §3). Only from the input method's menu: Fcitx5's status area
-  menu, or IBus's *Keyboards* property menu, has **Pair Keyboard (…)…** and **Erase All Pairings
-  on …** while a keyboard of a major-2 translator is connected, and **Forget …** while bada has its
-  key. Pairing says first what to do ("Hold A S D F (and nothing else) on the keyboard for 2
-  seconds.", with the translator's `security.pairing`), asks every 500 ms for up to 60 s, and then
-  says how it ended: the slot, not confirmed within 60 s, every slot used (Erase All Pairings frees
-  them), or blocked. Fcitx5 says it with a notification (the input panel's aux text without the
-  notifications addon); IBus with the auxiliary text and the menu's last row.
+- **Pairing** (major 2, bada-tide §3). From the input method's menu, or `bada tide pair`, `erase`
+  and `forget`. Fcitx5's status area menu, or IBus's *Keyboards* property menu, has **Pair Keyboard
+  (…)…** and **Erase All Pairings on …** while a keyboard of a major-2 translator is connected, and
+  **Forget …** while bada has its key. Pairing says first what to do ("Hold A S D F (and nothing
+  else) on the keyboard for 2 seconds.", with the translator's `security.pairing`), asks every 500
+  ms for up to 60 s, and then says how it ended: the slot, not confirmed within 60 s, every slot
+  used (Erase All Pairings frees them), or blocked. Fcitx5 says it with a notification (the input
+  panel's aux text without the notifications addon); IBus with the auxiliary text and the menu's
+  last row.
+- **`bada tide pair`**, **`erase`** and **`forget`** send their request on
+  `$XDG_RUNTIME_DIR/bada/tide.sock`, which the hub listens on (bada-tide §3): the folder is 0700,
+  the socket 0600, and a peer of another uid is closed at once. One JSON line per connection; the
+  answers are the menu's messages, as JSON lines, until `done`. A connection that sends nothing for
+  5 s is closed; eight at most. When Fcitx5 and ibus-engine-bada both run, the first to start keeps
+  the socket. A desktop with no tray (sway without one in its bar) shows no Fcitx5 menu, so this is
+  the way to pair, erase and forget there.
 - **The key** is a file, `$XDG_STATE_HOME/bada/tide-keys/<translator id>.key`
   (`~/.local/state/bada/tide-keys/`): the slot byte and K, 33 bytes, in a folder of mode 0700, the
   file 0600, written to a temporary file and renamed. Any program of the same user can read it. K
@@ -287,12 +295,17 @@ are spoken: 1, the open lease, and 2, paired sessions.
   `conflict`) and the translators' problems.
 - **Tests**: `bada_tide_tests` runs the core, the cryptography against FIPS 180, RFC 4231 and RFC
   8439, major 2 against ikarosu's keyboard side ported into the test, the key files, and the hub
-  on a `/sys` and `/dev` of its own, where the keyboard is a pseudo-terminal.
+  on a `/sys` and `/dev` of its own, where the keyboard is a pseudo-terminal, with the command
+  line's requests on a socket of its own.
 
 **Tested** on Arch Linux (Fcitx5, sway) with ikarosu on an HHKB Professional HYBRID Type-S (JIS),
 over USB, on tide major 1, its keymap sending かな and 英数 (`Lang1`, `Lang2`): the lease held,
-`harness.tide` shows what is taken, and the taken keys switch mode and profile in a field. Major 2
-and pairing have run only against the keyboard side in the tests. The IBus side builds and isn't
+`harness.tide` shows what is taken, and the taken keys switch mode and profile in a field. Major 2:
+paired from the Fcitx5 menu on that keyboard (ikarosu with DIP SW1 on, so no chord) and linked.
+`bada tide pair`, `erase` and `forget` have run against the hub with ikarosu 6d226e8's own
+`ikarosu_tide.c` behind a pseudo-terminal (paired, linked, keys decrypted, forgotten with the slot
+freed, erased), and against Fcitx5 with no keyboard connected; not yet on the keyboard itself. The
+rest of major 2 has run only against the keyboard side in the tests. The IBus side builds and isn't
 run.
 
 ## Not done

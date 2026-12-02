@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use bada_cli::folder::Folder;
 use bada_cli::server::{Options, Server, open_browser};
 use bada_cli::edit::Answer;
-use bada_cli::{VERSION, check, commands, layouts, page, state, typing, update};
+use bada_cli::{VERSION, check, commands, layouts, page, state, tide, typing, update};
 use bada_compat::Level;
 use serde_json::{Value, json};
 
@@ -35,6 +35,7 @@ bada, the command line (every command takes --json: one JSON object on stdout, e
   bada learned show | forget                    what was learned from your choices; forget it
   bada type [--profile <id>] \"<keys>\"          type on the engine with no text field
   bada state                                    the input method's published state
+  bada tide pair | erase | forget [<translator>]   ask the input method to pair a keyboard, erase its pairings, or forget its key
   bada schema settings | layout | keys
 ";
 
@@ -263,6 +264,19 @@ fn main() -> ExitCode {
         (Some("dict"), Some("import")) if a.words.len() == 3 && a.only(&[]) => commands::dict_import(&folder, w(2).unwrap()),
         (Some("learned"), Some("show")) if a.words.len() == 2 && a.only(&[]) => commands::learned_show(&folder),
         (Some("learned"), Some("forget")) if a.words.len() == 2 && a.only(&[]) => commands::learned_forget(&folder),
+        (Some("tide"), Some(word)) if tide::Do::parse(word).is_some() && a.words.len() <= 3 && a.only(&[]) => {
+            // What to do on the keyboard, as it comes: on stderr under --json, where stdout is the
+            // one object.
+            let json_out = a.json;
+            tide::request(tide::Do::parse(word).unwrap(), w(2), |message| {
+                if json_out {
+                    eprintln!("{message}");
+                } else {
+                    println!("{message}");
+                    let _ = std::io::stdout().flush();
+                }
+            })
+        }
         (Some("type"), Some(keys)) if a.words.len() == 2 && a.only(&["--profile"]) => typing::run(&folder, a.value("--profile"), keys),
         _ => return usage(),
     };
