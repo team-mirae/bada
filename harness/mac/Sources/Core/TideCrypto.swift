@@ -18,8 +18,11 @@ enum TideCrypto {
     static func chacha20(key: [UInt8], nonce: [UInt8], _ data: [UInt8]) -> [UInt8] {
         precondition(key.count == 32 && nonce.count == 12)
         func words(_ b: [UInt8]) -> [UInt32] {
-            stride(from: 0, to: b.count, by: 4).map { i in
-                UInt32(b[i]) | UInt32(b[i + 1]) << 8 | UInt32(b[i + 2]) << 16 | UInt32(b[i + 3]) << 24
+            stride(from: 0, to: b.count, by: 4).map { (i: Int) -> UInt32 in
+                var w = UInt32(b[i + 3])
+                w = w << 8 | UInt32(b[i + 2])
+                w = w << 8 | UInt32(b[i + 1])
+                return w << 8 | UInt32(b[i])
             }
         }
         let k = words(key), n = words(nonce)
@@ -27,7 +30,10 @@ enum TideCrypto {
         out.reserveCapacity(data.count)
         var block: UInt32 = 0
         while out.count < data.count {
-            let s: [UInt32] = [0x6170_7865, 0x3320_646E, 0x7962_2D32, 0x6B20_6574] + k + [block] + n
+            var s: [UInt32] = [0x6170_7865, 0x3320_646E, 0x7962_2D32, 0x6B20_6574]
+            s += k
+            s.append(block)
+            s += n
             var x = s
             func q(_ a: Int, _ b: Int, _ c: Int, _ d: Int) {
                 x[a] &+= x[b]; x[d] ^= x[a]; x[d] = x[d] << 16 | x[d] >> 16
