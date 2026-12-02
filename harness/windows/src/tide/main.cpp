@@ -17,7 +17,9 @@
 //
 // A pairing key (bada-tide §3) is kept in %LOCALAPPDATA%\bada\tide-keys\<translator id>.bin: the
 // slot byte and the 32 bytes of K, encrypted with DPAPI for the user (CryptProtectData). Forget
-// deletes the file. Randomness is BCryptGenRandom's.
+// deletes the file once the keyboard freed the key's slot (or can't free one); until then the
+// forget is pending, in this process only, and the window says why it waits. Randomness is
+// BCryptGenRandom's.
 //
 //   bada-tide.exe             runs until the folder has no translator
 //   bada-tide.exe --verbose   the same, and says what happens on stderr
@@ -257,6 +259,8 @@ struct Problem {
 std::vector<Translator> g_translators;
 std::vector<Problem> g_problems;
 std::map<std::string, Pairing> g_keys;  // the keys kept, of the major-2 translators in the folder
+// Pending forgets (bada-tide §3), by translator: what the user was last told about each.
+std::map<std::string, std::string> g_forgetting;
 
 bool HasTranslators(const fs::path& dir) {
     std::error_code ec;
@@ -312,6 +316,10 @@ bool LoadTranslators(const fs::path& dir) {
         for (const Translator& t : g_translators) {
             if (t.major != 2) continue;
             if (std::optional<Pairing> p = LoadKey(t.id)) g_keys[t.id] = *p;
+        }
+        // A translator turned off takes its pending forget with it: the key stays (§3, §11).
+        for (auto it = g_forgetting.begin(); it != g_forgetting.end();) {
+            it = g_keys.count(it->first) ? std::next(it) : g_forgetting.erase(it);
         }
     }
     return changed;
@@ -515,6 +523,8 @@ void Scan() {
         d->link = std::make_unique<Link>(std::move(group), SecureRandom);
         for (const Translator& t : d->link->translators()) {
             if (const auto k = g_keys.find(t.id); k != g_keys.end()) d->link->SetPairing(t.id, k->second);
+            // A forget that waited for the keyboard goes on with it (§3).
+            if (g_forgetting.count(t.id)) d->link->Forget(t.id, GetTickCount64());
         }
         d->reader = std::thread(ReadLoop, d.get());
         Note("%s: keyboard connected (%04x:%04x rev %04x, %zu translator(s))", id.c_str(), info->vendor, info->product,
@@ -650,6 +660,7 @@ void PublishStatus() {
         json::Value item = json::Object();
         item.Set("id", json::Str(t.id)).Set("name", json::Str(name.empty() ? t.id : name)).Set("connected", json::Bool(connected));
         item.Set("paired", json::Bool(g_keys.count(t.id) != 0)).Set("busy", json::Bool(busy));
+        item.Set("forgetting", json::Bool(g_forgetting.count(t.id) != 0));
         pairing.Push(std::move(item));
     }
     json::Value status = json::Object();
@@ -680,6 +691,7 @@ struct PairingUi {
     std::uint64_t serial = 0;  // the keyboard's device
     std::string translator, name;
     bool erase = false;
+    bool forget = false;  // it says how a forget goes: closing it cancels nothing
     bool done = false;
 };
 PairingUi g_ui;
@@ -711,8 +723,9 @@ LRESULT CALLBACK PairingProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             DestroyWindow(window);
             return 0;
         case WM_DESTROY:
-            // Cancel: the request stops going out; what the keyboard stored by then stays (§3).
-            if (!g_ui.done) {
+            // Cancel: the request stops going out; what the keyboard stored by then stays (§3). A
+            // forget's window only closes: the menu cancels the forget.
+            if (!g_ui.done && !g_ui.forget) {
                 if (Device* d = FindDevice(g_ui.serial)) {
                     d->link->Cancel();
                     d->link->TakeOutcome();
@@ -730,8 +743,9 @@ LRESULT CALLBACK PairingProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
-// A plain window, in the middle of the screen, above the others: the prompt, and Cancel.
-bool OpenUi(const std::wstring& title, const std::wstring& text) {
+// A plain window, in the middle of the screen, above the others: the prompt, and Cancel (or
+// Close). `activate` false: shown without taking the focus (news nobody asked for just now).
+bool OpenUi(const std::wstring& title, const std::wstring& text, bool activate = true, const wchar_t* button = L"Cancel") {
     static const bool registered = [] {
         WNDCLASSW wc = {};
         wc.lpfnWndProc = PairingProc;
@@ -759,17 +773,95 @@ bool OpenUi(const std::wstring& title, const std::wstring& text) {
     }
     g_ui.text = CreateWindowExW(0, L"STATIC", text.c_str(), WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, 20, 20,
                                 width - 40, height - 80, g_ui.window, nullptr, GetModuleHandleW(nullptr), nullptr);
-    g_ui.button = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+    g_ui.button = CreateWindowExW(0, L"BUTTON", button, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
                                   width - 120, height - 48, 100, 28, g_ui.window,
                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), GetModuleHandleW(nullptr), nullptr);
     if (g_ui.font) {
         SendMessageW(g_ui.text, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui.font), FALSE);
         SendMessageW(g_ui.button, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui.font), FALSE);
     }
+    if (!activate) {
+        ShowWindow(g_ui.window, SW_SHOWNOACTIVATE);
+        return true;
+    }
     ShowWindow(g_ui.window, SW_SHOWNORMAL);
     SetForegroundWindow(g_ui.window);
     SetFocus(g_ui.button);
     return true;
+}
+
+// --- Forget this keyboard (bada-tide §3)
+
+// What the window calls a keyboard: a connected one's USB product name, or the translator's id.
+std::string KeyboardName(const std::string& id) {
+    for (const auto& d : g_devices) {
+        for (const Translator& t : d->link->translators()) {
+            if (t.id == id && !d->product.empty()) return d->product;
+        }
+    }
+    return id;
+}
+
+// A forget's news, in the window: a pairing that runs keeps the window, and the news goes to the
+// log only. `activate`: the user just asked.
+void SayForget(const std::string& id, const std::string& message, bool done, bool activate) {
+    Note("%s: forget: %s", id.c_str(), message.c_str());
+    if (g_ui.window && !g_ui.forget && !g_ui.done) return;
+    if (g_ui.window && g_ui.forget) {
+        g_ui.translator = id;
+        SetUiText(Wide(message), done);
+        if (activate) SetForegroundWindow(g_ui.window);
+        else ShowWindow(g_ui.window, SW_SHOWNOACTIVATE);
+        return;
+    }
+    if (g_ui.window) DestroyWindow(g_ui.window);
+    g_ui.forget = true;
+    g_ui.translator = id;
+    if (!OpenUi(L"bada: Forget Keyboard", Wide(message), activate, L"Close")) {
+        g_ui = PairingUi{};
+        return;
+    }
+    g_ui.forget = true;  // OpenUi kept the rest of g_ui
+    g_ui.translator = id;
+    g_ui.done = done;
+}
+
+// Why each pending forget waits: told once for each reason (§3).
+void TellForgets() {
+    using Kind = Link::ForgetWait::Kind;
+    for (auto& [id, told] : g_forgetting) {
+        const std::string name = KeyboardName(id);
+        bool linked = false;
+        std::optional<Link::ForgetWait> wait;
+        for (const auto& d : g_devices) {
+            if (!d->link->Forgetting() || d->link->ForgettingTranslator() != id) continue;
+            linked = true;
+            if (!wait) wait = d->link->Waiting();
+        }
+        std::string why;
+        if (!linked) {
+            why = name + " isn't connected. Connect it to free its slot.";
+        } else if (wait) {
+            switch (wait->kind) {
+                case Kind::kConflict: why = wait->detail + " is running. Quit it to free the keyboard's slot."; break;
+                case Kind::kBlocked:
+                    why = "the keyboard refuses bada-tide for now (another program used its channel, or tide is off in its "
+                          "current mode). bada tries again by itself.";
+                    break;
+                case Kind::kSilent: why = "the keyboard doesn't answer. bada tries again by itself."; break;
+                case Kind::kPairing: why = "a pairing or an erase runs on the keyboard."; break;
+                case Kind::kOtherMajor: why = "the keyboard doesn't speak bada-tide 2 now. bada tries again by itself."; break;
+                case Kind::kAnswered: why = "the keyboard answered " + wait->detail + ". bada tries again in a minute."; break;
+            }
+        }
+        if (why.empty() || why == told) continue;
+        told = why;
+        SayForget(id,
+                  "Forget is waiting: " + why +
+                      "\r\n\r\nUntil then bada keeps the key and doesn't use it. Cancel Forgetting in the input menu "
+                      "keeps the pairing. If bada stops first, the keyboard stays paired.",
+                  false, false);
+    }
 }
 
 // What the user does, before anything is sent (§3, step 2).
@@ -825,11 +917,32 @@ void AfterLink(Device& d) {
     }
     if (std::optional<Link::Outcome> o = d.link->TakeOutcome()) {
         Note("%s: %s", o->translator.c_str(), Utf8(OutcomeText(*o)).c_str());
-        if (g_ui.window && g_ui.serial == d.serial && o->kind != Link::Outcome::Kind::kCancelled) EndUi(OutcomeText(*o));
+        if (g_ui.window && !g_ui.forget && g_ui.serial == d.serial && o->kind != Link::Outcome::Kind::kCancelled) {
+            EndUi(OutcomeText(*o));
+        }
+    }
+    // A forget ended (§3): the key's file goes, and the other keyboards of the model drop it.
+    if (std::optional<Link::Forgotten> f = d.link->TakeForgotten()) {
+        using How = Link::Forgotten::How;
+        ForgetKey(f->translator);
+        g_keys.erase(f->translator);
+        for (auto& other : g_devices) {
+            if (other.get() != &d) other->link->SetPairing(f->translator, std::nullopt);
+        }
+        std::string message = "bada forgot its key for " + KeyboardName(f->translator);
+        switch (f->how) {
+            case How::kFreed: message += ", and the keyboard freed its slot."; break;
+            case How::kNotHeld: message += ". The keyboard no longer had it: there was no slot to free."; break;
+            case How::kImpossible: message += ". The keyboard can't free one slot: it keeps it until Erase All Pairings."; break;
+        }
+        if (g_forgetting.erase(f->translator)) SayForget(f->translator, message, true, false);
+        else Note("%s: %s", f->translator.c_str(), message.c_str());
     }
 }
 
 std::deque<std::pair<ipc::Command, std::string>> g_commands;  // from WM_COPYDATA, to run
+
+void Tick();
 
 // A command of the user's from the input menu (src/core/tide_ipc.h), for a major-2 translator in
 // the folder (no other id names a file).
@@ -840,20 +953,46 @@ void RunCommand(ipc::Command command, const std::string& id) {
         return;
     }
     if (command == ipc::Command::kForget) {
-        // §3: bada's key goes; a connected keyboard that can frees its slot first (unpair), and the
-        // link drops the key when that ends. Otherwise the keyboard keeps the slot until Erase all
-        // pairings.
-        ForgetKey(id);
-        g_keys.erase(id);
+        // §3: the keyboard frees bada's slot first (unpair), then the key goes. Until the keyboard
+        // can be asked, the forget is pending; the key goes without freeing only where the
+        // translator or the keyboard has no unpair.
+        if (!g_keys.count(id) || g_forgetting.count(id)) return;
+        const Translator& t = *std::find_if(g_translators.begin(), g_translators.end(),
+                                            [&](const Translator& x) { return x.id == id && x.major == 2; });
+        if (!t.unpair_send) {
+            ForgetKey(id);
+            g_keys.erase(id);
+            for (auto& d : g_devices) d->link->SetPairing(id, std::nullopt);
+            SayForget(id, "bada forgot its key for " + KeyboardName(id) + ". The keyboard keeps its slot until Erase All Pairings.",
+                      true, true);
+            PublishStatus();
+            return;
+        }
+        g_forgetting[id] = "";
+        SayForget(id, "Freeing bada's slot on " + KeyboardName(id) + "\xE2\x80\xA6", false, true);
         const std::uint64_t now = GetTickCount64();
-        bool freeing = false;
-        for (auto& d : g_devices) freeing = d->link->Forget(id, now) || freeing;
-        Note("%s: the key is forgotten%s", id.c_str(), freeing ? "; freeing its slot on the keyboard" : "");
-        PublishStatus();
+        for (auto& d : g_devices) d->link->Forget(id, now);
+        Tick();
         return;
     }
-    // One at a time: one that runs comes to the front; one that ended makes way.
-    if (g_ui.window && !g_ui.done) {
+    if (command == ipc::Command::kCancelForget) {
+        if (!g_forgetting.erase(id)) return;
+        for (auto& d : g_devices) {
+            if (d->link->Forgetting() && d->link->ForgettingTranslator() == id) d->link->CancelForget();
+        }
+        SayForget(id, "Forgetting " + KeyboardName(id) + " is cancelled: bada keeps its key, and the keyboard stays paired.",
+                  true, true);
+        Tick();
+        return;
+    }
+    if (command == ipc::Command::kPair && g_forgetting.count(id)) {
+        SayForget(id, KeyboardName(id) + " is being forgotten: Cancel Forgetting in the input menu first, then pair.", false,
+                  true);
+        return;
+    }
+    // One at a time: one that runs comes to the front; one that ended makes way, and so does a
+    // forget's window (closing it cancels nothing).
+    if (g_ui.window && !g_ui.done && !g_ui.forget) {
         SetForegroundWindow(g_ui.window);
         return;
     }
@@ -916,6 +1055,7 @@ void Tick() {
         if (!note.empty()) Note("%s: %s", link.translator().id.c_str(), note.c_str());
         AfterLink(*d);
     }
+    TellForgets();
     PublishStatus();
 }
 

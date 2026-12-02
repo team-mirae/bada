@@ -205,19 +205,41 @@ public:
     std::optional<Key> Received(std::uint64_t now, const Bytes& report);
 
     // §3, on the user's action only: pair with a major-2 translator of this link, or erase every
-    // pairing on the keyboard. False if `translator` isn't one, or the link has no randomness.
+    // pairing on the keyboard. False if `translator` isn't one, the link has no randomness, or
+    // (pairing, not erasing) a forget is pending: pairing waits for it.
     bool Pair(const std::string& translator, std::uint64_t now);
     bool UnpairAll(const std::string& translator, std::uint64_t now);
     void Cancel();
-    bool Busy() const { return op_.has_value() || forget_.has_value(); }
+    // A pairing or an erase runs.
+    bool Busy() const { return op_.has_value(); }
 
-    // Forget this keyboard (§3), once the helper deleted the key: frees the key's slot on the
-    // keyboard with `unpair` (hello, then unpair with the stored slot), then drops the key, on any
-    // answer, when the keyboard can't, or after 5 s. True when the unpair is tried; false: the key
-    // is dropped at once (no `unpair` in the translator, a pairing runs, a conflict, or no key the
-    // keyboard knows).
-    bool Forget(const std::string& translator, std::uint64_t now);
+    // Forget this keyboard (§3): frees the key's slot on the keyboard with `unpair` (hello, then
+    // unpair instead of auth), then drops the key. Until then the forget is pending: the key stays,
+    // and no session uses it. It waits through conflicts, `blocked`, silence, another major and
+    // error answers (Waiting says why), never on a clock. The key is dropped without freeing only
+    // where that is impossible: no `unpair` in the translator or the keyboard's features. A pairing
+    // or an erase that runs goes first. The end comes back from TakeForgotten (and the helper
+    // deletes the key's file then).
+    void Forget(const std::string& translator, std::uint64_t now);
+    // The user cancelled the pending forget: the key is used again as before.
+    void CancelForget();
     bool Forgetting() const { return forget_.has_value(); }
+    const std::string& ForgettingTranslator() const { return forget_->translator; }
+    struct Forgotten {
+        enum class How {
+            kFreed,       // unpair ok (or every pairing erased)
+            kNotHeld,     // no slot holds the key: nothing to free
+            kImpossible,  // the keyboard can't unpair one key: it keeps the slot until Erase all
+        } how = How::kFreed;
+        std::string translator;
+    };
+    std::optional<Forgotten> TakeForgotten();
+    // Why the pending forget waits now; nullopt while it goes on (or there is none).
+    struct ForgetWait {
+        enum class Kind { kConflict, kBlocked, kSilent, kPairing, kOtherMajor, kAnswered } kind;
+        std::string detail;  // kConflict: the program's name; kAnswered: the keyboard's status
+    };
+    std::optional<ForgetWait> Waiting() const;
 
     // How a pairing or an erase ended.
     struct Outcome {
@@ -268,7 +290,6 @@ private:
     };
     struct ForgetRun {
         std::string translator;
-        std::uint64_t started = 0;
     };
 
     bool Usable(size_t i) const;
@@ -280,7 +301,7 @@ private:
     void Blocked(std::uint64_t now);
     void Failed(const std::string& status, std::uint64_t now);
     void Finish(Outcome::Kind kind, int slot = -1, std::string detail = {});
-    void Drop(const std::string& why);
+    void EndForget(Forgotten::How how, const std::string& why);
     std::optional<Bytes> TickOp(std::uint64_t now);
     std::optional<Key> Run(const Incoming& in);
     std::set<std::string> WantedTake(const Host& host) const;
@@ -297,7 +318,9 @@ private:
     std::set<std::string> features_;
     std::string version_;  // the keyboard's, from its hello reply
     int lease_ms_ = 3000;
-    std::string conflict_;
+    std::string conflict_, conflict_name_;
+    std::string error_status_;                 // the status that put the link in kError
+    Phase forget_left_ = Phase::kUnsupported;  // why a pending forget's translator was left for another
     std::uint64_t retry_at_ = 0;
     bool unpaired_retry_ = false;  // unpaired, but a major-1 translator is tried at retry_at_
     std::optional<std::uint64_t> last_sent_at_;
@@ -313,7 +336,8 @@ private:
     std::uint32_t ctr_ = 0;
     std::optional<std::uint32_t> last_seq_;
     std::optional<Op> op_;
-    std::optional<ForgetRun> forget_;  // Forget this keyboard, while unpair runs
+    std::optional<ForgetRun> forget_;  // Forget this keyboard, while it is pending
+    std::optional<Forgotten> forgotten_;
     std::optional<Outcome> outcome_;
     std::vector<KeyChange> changes_;
     std::set<std::string> take_;
