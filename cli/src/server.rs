@@ -10,6 +10,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -167,7 +168,8 @@ impl Server {
                     let shared = self.shared.clone();
                     // A browser opens connections it doesn't use at once: each has its own thread,
                     // so an idle one keeps nothing waiting.
-                    std::thread::spawn(move || shared.serve(stream));
+                    // A thread the system can't make drops that one connection, not the host.
+                    let _ = std::thread::Builder::new().spawn(move || shared.serve(stream));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(15)),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -299,7 +301,13 @@ impl Shared {
             }
             // The page is there.
             *self.until.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now() + self.idle;
-            let (status, body) = self.api(&request.method, call, &request.body);
+            // A call the host fails on is answered, and the host goes on: what the page sends never
+            // takes the host down, nor leaves the page waiting.
+            let (status, body) =
+                std::panic::catch_unwind(AssertUnwindSafe(|| self.api(&request.method, call, &request.body)))
+                    .unwrap_or_else(|_| {
+                        (500, json!({"ok": false, "error": "the host failed on this call"}).to_string())
+                    });
             respond(&mut stream, status, JSON, body.as_bytes());
             if status == 200 && call == "bye" {
                 self.stop.store(true, Ordering::SeqCst);

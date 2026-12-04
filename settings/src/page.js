@@ -52,7 +52,7 @@ export async function mount(root, host, options = {}) {
   root.classList.add("bada-settings");
   const c = {
     info: { platform: "web", harness: "", version: "", folder: "", embedded: false }, describe: {}, stock: [], files: { settings: null, dictionary: null, learned: null, layouts: [], history: [] },
-    state: null, file: M.fresh(), problems: [], saved: true, saving: false, dirty: false, lost: null, unreadable: false, layouts: [], dict: { positive: [], negative: [], rest: {} }, dictBad: false, learned: null,
+    state: null, file: M.fresh(), problems: [], saved: true, saving: false, dirty: false, lost: null, refused: null, unreadable: false, layouts: [], dict: { positive: [], negative: [], rest: {} }, dictBad: false, learned: null,
   };
   const ui = { tab: "Profiles", profile: "@muhenkan", layout: null, query: "", json: false, editKey: null, recording: false, draft: null, checked: null, confirm: null, note: "", copyId: null };
 
@@ -75,8 +75,17 @@ export async function mount(root, host, options = {}) {
 
   // ---------- reading and writing ----------
 
+  /** A call of the host. No answer: the host is gone. An answer that refuses it: said, and the page goes on. */
   async function call(f) {
-    try { return await f(); } catch (e) { c.lost = String(e.message ?? e); drawStatus(); return null; }
+    try {
+      const answer = await f();
+      if (c.refused) { c.refused = null; drawStatus(); }
+      return answer;
+    } catch (e) {
+      if (e?.status) c.refused = String(e.message); else c.lost = String(e?.message ?? e);
+      drawStatus();
+      return null;
+    }
   }
   function take(files) {
     if (!files) return;
@@ -129,6 +138,12 @@ export async function mount(root, host, options = {}) {
   }
   /** Changes the file, shows it, and writes it. */
   function change(f) { f(c.file); draw(); save(); }
+  /**
+   * Changes the file and writes it, and leaves the page as it is: for a field the user is still in.
+   * Drawn again from its own `change` event, a field would be taken away under the key or the click
+   * that fired it (a step of an arrow key, a click on another control).
+   */
+  function quiet(f) { f(c.file); jsonText.textContent = M.print(c.file); drawStatus(); save(); }
   /** Changes only what the page shows. */
   function show(f) { f(); draw(); }
   async function refreshState() {
@@ -194,8 +209,18 @@ export async function mount(root, host, options = {}) {
       h("span", { class: "order" }, h("button", { "aria-label": "Earlier", disabled: at === 0, onclick: () => move(at, -1) }, "▲"), h("button", { "aria-label": "Later", disabled: at === p.layouts.length - 1, onclick: () => move(at, 1) }, "▼")),
       h("span", { class: "name" }, layoutName(id), " ", h("span", { class: "mono muted" }, id)),
       layoutOf(id) ? pill(M.READS[layoutOf(id).read] ?? layoutOf(id).read) : pill("not installed", "warn"),
-      h("label", { class: "row", title: "Multiplies the score of everything this layout offers" }, "×", h("input", { type: "number", min: 0, max: 10, step: 0.1, value: p.weights?.[id] ?? 1, "aria-label": `Weight of ${layoutName(id)}`,
-        onchange: e => change(() => { const w = Math.min(10, Math.max(0, Number(String(e.target.value).replace(",", ".")))); if (!Number.isFinite(w)) return; p.weights ??= {}; if (w === 1) delete p.weights[id]; else p.weights[id] = w; if (!Object.keys(p.weights).length) delete p.weights; }) })),
+      h("label", { class: "row", title: "Multiplies the score of everything this layout offers" }, "×", h("input", { type: "number", min: 0, max: M.MAX_WEIGHT, step: 0.1, value: M.readWeight(p.weights?.[id]) ?? 1, "aria-label": `Weight of ${layoutName(id)}`,
+        // The field stays while the user is in it: arrow keys and the field's own buttons step it,
+        // and a click elsewhere lands where it was aimed. Nothing or not a number: the field shows
+        // the weight again, and nothing is written.
+        onchange: e => {
+          const w = M.readWeight(e.target.value);
+          if (w == null) { e.target.value = String(M.readWeight(p.weights?.[id]) ?? 1); return; }
+          if (e.target.value !== String(w)) e.target.value = String(w);
+          if (w === 1 ? p.weights?.[id] == null : p.weights?.[id] === w) return;
+          quiet(() => { M.setWeight(p, id, w); });
+          page.querySelector(`[data-learned-of="${id}"]`)?.replaceWith(learnedLabel(p, id));
+        } })),
       h("button", { class: "quiet", "aria-label": `Remove ${layoutName(id)}`, onclick: () => change(() => { p.layouts.splice(at, 1); }) }, "×")));
     const rest = c.layouts.filter(l => !p.layouts.includes(l.id));
     const from = p.layouts.map(layoutOf).filter(l => l && l.forms.length);
@@ -259,6 +284,14 @@ export async function mount(root, host, options = {}) {
         row(h("button", { onclick: () => show(() => { ui.tab = "Keys"; }) }, "Edit in Keys"))));
   }
 
+  /** The weight a layout has in a profile, as the Learning card shows it: the user's, else the learned one. */
+  function learnedLabel(p, id) {
+    const learned = M.learnedIn(c.learned, p.id).weights[id] ?? 1;
+    const label = p.weights?.[id] != null ? h("span", { class: "muted" }, `×${p.weights[id]} (yours)`) : pill(`×${learned.toFixed(3)}`, c.file.engine.henkan.learn === true ? "on" : "");
+    label.dataset.learnedOf = id;
+    return label;
+  }
+
   /** Learning from choices (§8.4): one setting for every profile, and what this one has learned. */
   function learningCard(p) {
     const on = c.file.engine.henkan.learn === true;
@@ -276,8 +309,7 @@ export async function mount(root, host, options = {}) {
         "It learns weights only, never words, and keeps only counts, on this device. A weight you set above wins over a learned one."),
       shown.length ? h("div", { class: "stack tight" },
         h("span", { class: on ? "" : "muted" }, `Learned in this profile, from ${Math.round(learned.choices)} choice${Math.round(learned.choices) === 1 ? "" : "s"}${on ? "" : " (not in use while learning is off)"}:`),
-        shown.map(id => row(h("span", {}, layoutName(id)), grow(),
-          p.weights?.[id] != null ? h("span", { class: "muted" }, `×${p.weights[id]} (yours)`) : pill(`×${learned.weights[id].toFixed(3)}`, on ? "on" : "")))) : null,
+        shown.map(id => row(h("span", {}, layoutName(id)), grow(), learnedLabel(p, id)))) : null,
       c.files.learned ? row(grow(),
         ui.confirm === "learned" ? [h("span", { class: "muted" }, "Forget everything learned, in every profile?"), h("button", { class: "danger", onclick: forget }, "Forget"),
           h("button", { onclick: () => show(() => { ui.confirm = null; }) }, "Keep")]
@@ -571,6 +603,7 @@ export async function mount(root, host, options = {}) {
         : h("span", {}, h("span", { class: `dot${c.problems.length ? " warn" : ""}` }), c.saving ? "Saving…" : !c.saved || errors ? "Not saved: the last good file stays in effect" : c.files.settings ? "Saved, and in effect" : "Nothing written yet"),
       c.info.folder ? mono(c.info.platform === "web" ? c.info.folder : `${c.info.folder}${sep}settings.json`) : null,
       h("span", {}, c.problems.length ? `${c.problems.length} problem${c.problems.length > 1 ? "s" : ""}` : "No problems"),
+      c.refused && !c.lost ? h("span", { class: "errline" }, `The settings host refused a call: ${c.refused}`) : null,
       c.unreadable ? banner(mono("settings.json"), " can't be read, so this is a new file. Your first change replaces it; the old one is kept in history (Files tab).") : null,
       c.problems.length ? h("div", { class: "problems" }, c.problems.map(p => h("div", {}, h("b", {}, p.level), " ", p.path ? mono(p.path) : null, " ", p.code, ": ", p.message))) : null,
     ].filter(Boolean));

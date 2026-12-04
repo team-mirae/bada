@@ -462,3 +462,74 @@ fn a_page_that_never_comes_or_goes_silent_stops_the_host() {
     server.run().unwrap();
     assert!(started.elapsed() < Duration::from_secs(5));
 }
+
+/// What a weight field can send (the settings page's Profiles tab): every value is answered, the
+/// ones out of 0 to 10 or not a number are refused, and the host goes on serving. A weight stepped
+/// to either end of the range is written as it is.
+#[test]
+fn weights_the_page_sends_never_take_the_host_down() {
+    let temp = Temp::new("weights");
+    std::fs::write(temp.0.join("index.html"), "page").unwrap();
+    let dir = temp.0.join("bada");
+    let server = Server::bind(Options::new(Folder::at(&dir), temp.0.clone())).unwrap();
+    let page = Page { port: server.port(), token: server.token().to_string() };
+    let running = std::thread::spawn(move || server.run());
+    let weighted = |weight: Value| example(|f| f["engine"]["henkan"]["profiles"][1]["weights"]["en-qwerty"] = weight);
+
+    // Stepped to the ends, and between: written.
+    for weight in [json!(0), json!(0.1), json!(1.1), json!(9.9), json!(10), json!(10.0)] {
+        let (status, wrote) =
+            page.call("POST", "/api/write", json!({"name": "settings.json", "text": weighted(weight.clone())}));
+        assert_eq!((status, &wrote["ok"]), (200, &json!(true)), "{weight}: {wrote}");
+    }
+    let written = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+
+    // Past the ends, or not a number: refused, with the weight's path, and nothing written.
+    for weight in [
+        json!(10.1),
+        json!(-0.1),
+        json!(-1e300),
+        json!(1e300),
+        json!("1.5"),
+        json!(""),
+        json!(null),
+        json!(true),
+        json!([1]),
+    ] {
+        let (status, refused) =
+            page.call("POST", "/api/write", json!({"name": "settings.json", "text": weighted(weight.clone())}));
+        assert_eq!((status, &refused["ok"]), (200, &json!(false)), "{weight}: {refused}");
+        assert!(refused["problems"].as_array().is_some_and(|p| !p.is_empty()), "{weight}: {refused}");
+        let (_, checked) = page.call("POST", "/api/check", json!({"settings": weighted(weight.clone())}));
+        assert_eq!(checked["ok"], json!(false), "{weight}");
+    }
+    let range = weighted(json!(10.1));
+    let (_, refused) = page.call("POST", "/api/write", json!({"name": "settings.json", "text": range}));
+    assert_eq!(refused["problems"][0]["path"], json!("engine.henkan.profiles[1].weights.en-qwerty"));
+    // A number JSON can't hold, and text that isn't JSON at all.
+    let huge = weighted(json!(1)).replace("\"en-qwerty\": 1", "\"en-qwerty\": 1e400");
+    assert!(huge.contains("1e400"));
+    for text in [
+        huge.as_str(),
+        "{\"format\": \"bada-settings/2\", \"engine\": {\"henkan\": {\"profiles\": [{\"weights\": NaN}]}}}",
+        "{",
+        "",
+    ] {
+        let (status, refused) = page.call("POST", "/api/write", json!({"name": "settings.json", "text": text}));
+        assert_eq!((status, &refused["ok"]), (200, &json!(false)), "{text}");
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), written, "nothing refused was written");
+
+    // Bodies a page shouldn't send: answered, not dropped.
+    let token = format!("X-Bada-Token: {}\r\n", page.token);
+    assert_eq!(page.request("POST", "/api/write", &token, "{\"name\": \"settings.json\", \"text\": 1.5}").0, 400);
+    assert_eq!(page.request("POST", "/api/write", &token, "{\"name\": \"settings.json\", \"text\": NaN}").0, 400);
+    assert_eq!(page.request("POST", "/api/write", &token, "\u{feff}{}").0, 400);
+    assert_eq!(page.request("POST", "/api/write", &format!("{token}Content-Length: x\r\n"), "").0, 400);
+
+    // Still there, and still the same file.
+    let (status, files) = page.call("GET", "/api/files", Value::Null);
+    assert_eq!((status, &files["settings"]["text"]), (200, &json!(written)));
+    assert_eq!(page.call("POST", "/api/bye", json!({})).0, 200);
+    running.join().unwrap().unwrap();
+}
