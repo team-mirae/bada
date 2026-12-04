@@ -29,6 +29,13 @@ A longer history helps English and Japanese. Korean's held-out words are words t
 (one in 20 of `ko-words.tsv`), and those it reads worse with a longer history: bada roman's whole
 words fall from 98.2% to 93% at order 6.
 
+`ko-2-set` is also trained on Shift held too long (`HELD_OVER`): after ㅆ ㄲ ㄸ ㅃ ㅉ ㅒ ㅖ, Shift
+still down over the next key (one in 10) or two (one in 100) where it types the same jamo, as in
+쓰는 typed fast as `TMsms`; and on every syllable that takes Shift, typed only so (source
+`syllables`, 4%), so a rare one (`TIfk`, 쌰라) still looks Korean. English isn't lowercased: a
+capital stays evidence for English. The cost is short capitals that are also such keys: `TY` (쑈),
+`WB` (쮸), `TLS` (씬).
+
 ## Accuracy
 
 Held-out items, by weight, read as their own layout against `en-qwerty`, `ko-2-set`,

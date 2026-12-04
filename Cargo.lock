@@ -39,6 +39,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bada-keymodel"
+version = "0.4.2"
+dependencies = [
+ "bada-compat",
+ "bada-engine",
+ "serde_json",
+]
+
+[[package]]
 name = "bada-sign"
 version = "0.4.2"
 dependencies = [

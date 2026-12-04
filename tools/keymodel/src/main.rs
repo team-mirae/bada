@@ -15,7 +15,11 @@
 //! - English on en-qwerty, en-qwerty-us, en-dvorak, en-colemak: key by key.
 //! - Korean on ko-2-set: syllable by syllable. The first way that composes the word so far, fewest
 //!   presses first, has ROBOT of a word's weight; the rest goes to ways drawn for each syllable
-//!   from all its ways, a way less likely the more presses and Shift it takes (ㅗ ㅏ for ㅘ).
+//!   from all its ways, a way less likely the more presses and Shift it takes (ㅗ ㅏ for ㅘ). Each
+//!   way also with Shift held too long (HELD_OVER): after a press that takes it (ㅆ, ㅒ), still down
+//!   for the next press or two where it types the same jamo, as in 쓰는 typed fast as `TMsms`.
+//!   And every syllable that takes Shift (ㅆ, ㅒ: `shifted_syllables`) once, only with Shift held
+//!   too long, at a small share (SHARES), so a rare one (쌰, 씼) typed so still looks Korean.
 //! - Korean on ko-bada-roman: spelled, run together or with the layout's break between syllables:
 //!   the one the layout reads as the word has most of the weight.
 //! - Korean on both: also with a full stop, comma, question or exclamation mark after the word
@@ -94,6 +98,7 @@ const SHARES: &[(&str, &str, &str, f64)] = &[
     ("ja", "law", "word", 0.08),
     ("ko", "words", "word", 0.88),
     ("ko", "law", "word", 0.12),
+    ("ko", "syllables", "word", 0.04),
 ];
 /// Korean on ko-2-set: the first way that composes has this much of a word's weight; the rest is
 /// shared by the ways drawn for it.
@@ -320,6 +325,64 @@ fn drawn_plan(l: &Layout, ways: &HashMap<char, Ways>, word: &str, state: &mut u6
     Some(plan)
 }
 
+/// Shift held too long: after a press that takes Shift (ㅆ, ㄲ, ㄸ, ㅃ, ㅉ, ㅒ, ㅖ), Shift is still
+/// down for the next press, or the next two, where it types the same jamo (2-set's ⇧M is ㅡ, as M
+/// is): 쓰는 typed fast as `TMsms`. Each press that takes Shift is held over one more press this
+/// often, and over two more this often.
+const HELD_OVER: [f64; 2] = [0.1, 0.01];
+/// At most this many presses of a word are held over; a way with more is left to the way itself.
+const HELD_PRESSES: usize = 2;
+
+/// The ways `plan` (which types `word`) is typed with Shift held too long (HELD_OVER), each with its
+/// share; the plan itself has the rest. Shift is held over a press only where the whole still reads
+/// as the word, so the Shift there changes nothing.
+fn held_over(l: &Layout, word: &str, plan: &[Press]) -> Vec<(Vec<Press>, f64)> {
+    let idle = |i: usize| {
+        let mut p = plan.to_vec();
+        p[i].layer = Layer::Shift;
+        plan[i].layer == Layer::Base && reads(l, &p).as_deref() == Some(word)
+    };
+    // For each press that takes Shift: the presses after it that it may be held over, with their share.
+    let mut choices: Vec<Vec<(Vec<usize>, f64)>> = vec![];
+    for i in (0..plan.len()).filter(|&i| plan[i].layer == Layer::Shift) {
+        let mut over = vec![];
+        for (n, &share) in HELD_OVER.iter().enumerate() {
+            let at = i + 1 + n;
+            if at >= plan.len() || !idle(at) {
+                break;
+            }
+            over.push(((i + 1..=at).collect::<Vec<usize>>(), share));
+        }
+        if !over.is_empty() {
+            choices.push(over);
+        }
+    }
+    // Every way to hold over at most HELD_PRESSES of them: the product of each press's chances.
+    let mut ways: Vec<(Vec<usize>, f64, usize)> = vec![(vec![], 1.0, 0)];
+    for over in &choices {
+        let none = 1.0 - over.iter().map(|o| o.1).sum::<f64>();
+        let mut next = vec![];
+        for (held, share, n) in &ways {
+            next.push((held.clone(), share * none, *n));
+            if *n < HELD_PRESSES {
+                next.extend(over.iter().map(|(at, s)| ([&held[..], at].concat(), share * s, n + 1)));
+            }
+        }
+        ways = next;
+    }
+    let mut out: Vec<(Vec<Press>, f64)> = vec![];
+    for (held, share, _) in ways.into_iter().filter(|w| !w.0.is_empty()) {
+        let mut p = plan.to_vec();
+        held.iter().for_each(|&i| p[i].layer = Layer::Shift);
+        if reads(l, &p).as_deref() == Some(word) {
+            out.push((p, share));
+        }
+    }
+    let rest = 1.0 - out.iter().map(|w| w.1).sum::<f64>();
+    out.insert(0, (plan.to_vec(), rest));
+    out
+}
+
 // ---------- spelled: Korean in letters, kana, romaji ----------
 
 /// ko-bada-roman: the word spelled, syllables run together and split by the layout's break.
@@ -474,7 +537,19 @@ fn items() -> Vec<Item> {
         let test = fnv(word) % HELD == 0;
         out.push(Item { group: ("ko".into(), "words".into(), "word".into()), test, text: word.into(), count: n.trim().parse().unwrap() });
     }
+    out.extend(shifted_syllables().map(|s| Item { group: ("ko".into(), "syllables".into(), "word".into()), test: false, text: s.into(), count: 1.0 }));
     out
+}
+
+/// Every syllable that takes Shift on 2-set (a tense onset, ㅒ or ㅖ), once each, for ko-2-set alone,
+/// and only with Shift held too long after it (HELD_OVER). Most are rare in words (쌰, 씼), and
+/// without them a Shift held over their vowel would look like no Korean at all; typed as they are,
+/// they would make rare syllables look common (`TP` as 쎼).
+fn shifted_syllables() -> impl Iterator<Item = char> {
+    ('가'..='힣').filter(|&s| {
+        let (i, v, _) = jamo(s);
+        "ㄲㄸㅃㅆㅉ".contains(i) || "ㅒㅖ".contains(v)
+    })
 }
 
 fn model(id: &str) -> usize {
@@ -553,21 +628,35 @@ fn runs(items: &[Item]) -> Vec<Run> {
                 }
             }
             _ => {
-                let rank = rank[item.text.as_str()];
+                // A listed syllable is typed on ko-2-set alone, as the rarest word.
+                let syllable = item.group.1 == "syllables";
+                let rank = if syllable { usize::MAX - 1 } else { rank[item.text.as_str()] };
                 match first_plan(two_set, &composer, &item.text) {
                     None => fail("ko-2-set"),
                     Some(first) => {
                         let drawn = DRAWN.iter().find(|d| rank < d.0).map_or(1, |d| d.1);
                         let mut state = fnv(&item.text) ^ 0x9E3779B97F4A7C15 | 1;
+                        // Each way also with Shift held too long, which has part of its weight.
+                        // The marks go after the first way.
+                        let mut ways = vec![];
                         for _ in 0..drawn {
                             let plan = drawn_plan(two_set, &composer, &item.text, &mut state).unwrap_or_else(|| first.clone());
-                            add("ko-2-set", Some(plan), (1.0 - ROBOT) / drawn as f64);
+                            ways.push((plan, (1.0 - ROBOT) / drawn as f64, false));
                         }
-                        for &(mark, share) in two_set_marks.iter().filter(|_| rank < MARKED) {
-                            add("ko-2-set", Some([&first[..], &[mark]].concat()), share);
+                        ways.push((first, ROBOT, true));
+                        for (plan, part, marked) in ways {
+                            // A listed syllable only so: as itself, it is as rare as its words make it.
+                            for (held, share) in held_over(two_set, &item.text, &plan).into_iter().skip(syllable as usize) {
+                                for &(mark, s) in two_set_marks.iter().filter(|_| marked && rank < MARKED) {
+                                    add("ko-2-set", Some([&held[..], &[mark]].concat()), s * share);
+                                }
+                                add("ko-2-set", Some(held), part * share);
+                            }
                         }
-                        add("ko-2-set", Some(first), ROBOT);
                     }
+                }
+                if syllable {
+                    return out;
                 }
                 let Some(plans) = roman_plans(roman, &spellings["ko-bada-roman"], &item.text) else {
                     fail("ko-bada-roman");
