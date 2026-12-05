@@ -13,15 +13,18 @@
 // send goes on the device's own thread, so a keyboard that doesn't take it holds up nothing (§8: a
 // renewal that can't go now goes at the next one).
 //
-// Pairing (§3) runs only on the user's action: from the frontend's menu (Pair, UnpairAll, Forget),
-// or from the command line's `bada tide pair`, `erase` and `forget`, requests on a Unix socket (Options::requests).
-// What the user must do, and how it ended, comes back as `pairing` messages in plain words, and to
-// the command line that asked.
+// Pairing (§3) runs only on the user's action: from the frontend's menu (Pair, UnpairAll, Forget,
+// CancelForget), or from the command line's `bada tide pair`, `erase`, `forget` and `cancel`,
+// requests on a Unix socket (Options::requests). What the user must do, why a forget waits, and how
+// it ended, comes back as `pairing` messages in plain words, and to the command line that asked.
+// A forget keeps the key's file until the keyboard freed the slot (or can't): it is pending until
+// then, in this process only.
 #pragma once
 
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -45,7 +48,8 @@ public:
         std::function<void(const tide::Link::Key&)> key;
         // The status (Status()) changed, or what Keyboards() lists.
         std::function<void()> changed;
-        // A pairing's message for the user: what to do now (`done` false), or how it ended.
+        // A pairing's or a forget's message for the user: what to do now, or why a forget waits
+        // (`done` false), or how it ended.
         std::function<void(const std::string& message, bool done)> pairing;
         // Where the pairing keys are kept. Empty: tide::KeysDir().
         std::filesystem::path keys_dir;
@@ -77,10 +81,11 @@ public:
         std::string translator, name;
         bool connected = false;  // a keyboard of it is linked: Pair and UnpairAll can go
         bool paired = false;     // bada has its key: Forget can go
-        bool busy = false;       // a pairing, or a forget's unpair, runs on it
+        bool busy = false;       // a pairing runs on it
+        bool forgetting = false; // a forget of its key is pending: CancelForget can go, Pair can't
         bool operator==(const Keyboard& o) const {
             return translator == o.translator && name == o.name && connected == o.connected && paired == o.paired &&
-                   busy == o.busy;
+                   busy == o.busy && forgetting == o.forgetting;
         }
     };
     std::vector<Keyboard> Keyboards() const;
@@ -88,6 +93,7 @@ public:
     void Pair(const std::string& translator);
     void UnpairAll(const std::string& translator);
     void Forget(const std::string& translator);
+    void CancelForget(const std::string& translator);
 
 private:
     struct Device;
@@ -109,6 +115,7 @@ private:
     void StartPair(const std::string& translator, bool erase);
     void Finished(Device& d, const tide::Link::PairResult& result);
     void Forgotten(const tide::Link::Forgotten& forgotten);
+    void TellForgets();
     void LoadKeys(tide::Link& link);
     void Say(const std::string& translator, const std::string& message, bool done, bool ok = false);
     void Listen();
@@ -116,6 +123,9 @@ private:
     void ReadFrom(Client& c);
     void Request(Client& c, const std::string& line);
     void Tell(Client& c, const std::string& message, bool done, bool ok);
+    // A forget's end, told to its command lines: `forget_ok` to those that asked to forget,
+    // `cancel_ok` to those that asked to cancel.
+    void SayForgetEnd(const std::string& translator, const std::string& message, bool forget_ok, bool cancel_ok);
     void DropClients(bool all);
     const tide::Translator* Pairable(const std::string& translator) const;
     std::set<std::string> RunningPrograms() const;
@@ -135,6 +145,8 @@ private:
     std::set<std::string> unopened_;
     std::vector<Keyboard> keyboards_;  // as last told the frontend
     std::set<std::string> stored_;      // the translators bada has a key for
+    // Pending forgets (§3), by translator: what the user was last told about each.
+    std::map<std::string, std::string> forgetting_;
     std::filesystem::path keys_dir_;
     // The command line's requests: the socket (ours to remove only when we made it), and who is
     // connected.

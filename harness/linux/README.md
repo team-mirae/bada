@@ -253,16 +253,17 @@ are spoken: 1, the open lease, and 2, paired sessions.
   `lib/udev/rules.d`) tags the keyboards of this repository's translators `uaccess`, so the user at
   the seat may open them; then `sudo udevadm control --reload && sudo udevadm trigger` or replug. A
   keyboard that matches and can't be opened is a `tide-no-access` warning in `harness.problems`.
-- **Pairing** (major 2, bada-tide §3). From the input method's menu, or `bada tide pair`, `erase`
-  and `forget`. Fcitx5's status area menu, or IBus's *Keyboards* property menu, has **Pair Keyboard
-  (…)…** and **Erase All Pairings on …** while a keyboard of a major-2 translator is connected, and
-  **Forget …** while bada has its key. Pairing says first what to do ("Hold A S D F (and nothing
+- **Pairing** (major 2, bada-tide §3). From the input method's menu, or `bada tide pair`, `erase`,
+  `forget` and `cancel`. Fcitx5's status area menu, or IBus's *Keyboards* property menu, has **Pair
+  Keyboard (…)…** and **Erase All Pairings on …** while a keyboard of a major-2 translator is
+  connected, **Forget …** while bada has its key, and **Cancel Forgetting …** (instead of Forget and
+  Pair) while a forget waits. Pairing says first what to do ("Hold A S D F (and nothing
   else) on the keyboard for 2 seconds.", with the translator's `security.pairing`), asks every 500
   ms for up to 60 s, and then says how it ended: the slot, not confirmed within 60 s, every slot
   used (Erase All Pairings frees them), or blocked. Fcitx5 says it with a notification (the input
   panel's aux text without the notifications addon); IBus with the auxiliary text and the menu's
   last row.
-- **`bada tide pair`**, **`erase`** and **`forget`** send their request on
+- **`bada tide pair`**, **`erase`**, **`forget`** and **`cancel`** send their request on
   `$XDG_RUNTIME_DIR/bada/tide.sock`, which the hub listens on (bada-tide §3): the folder is 0700,
   the socket 0600, and a peer of another uid is closed at once. One JSON line per connection; the
   answers are the menu's messages, as JSON lines, until `done`. A connection that sends nothing for
@@ -272,8 +273,14 @@ are spoken: 1, the open lease, and 2, paired sessions.
 - **The key** is a file, `$XDG_STATE_HOME/bada/tide-keys/<translator id>.key`
   (`~/.local/state/bada/tide-keys/`): the slot byte and K, 33 bytes, in a folder of mode 0700, the
   file 0600, written to a temporary file and renamed. Any program of the same user can read it. K
-  comes from getrandom(2). Forget deletes the file, and frees the key's slot on a connected keyboard
-  that can (`unpair`: hello, then unpair, within 5 s); otherwise the keyboard keeps its slot.
+  comes from getrandom(2).
+- **Forget** (bada-tide §3) frees the key's slot on the keyboard (`unpair`: hello, then unpair
+  instead of auth), then deletes the file. Until the keyboard can be asked (not connected, a
+  conflicting program, `blocked`, no answer, an error answer) the forget waits: the file stays, no
+  session uses the key, and the menu's message says why, once for each reason ("Forget is waiting:
+  …"). A command line that asked hears the same lines, and the end. The file goes without freeing
+  only when the translator or the keyboard has no `unpair`. Cancel Forgetting keeps the key. A
+  pending forget lives in the hub's process: after a restart the keyboard is paired again.
 - **The lease.** Major 1: `hello` after every connect, then `state`. Major 2: `hello` with a fresh
   challenge, `auth`, then `state` with its counter and tag; the link is held, and takes anything,
   only once a `state` reply decrypted to what was sent. Only replies to a request of this harness's
@@ -294,9 +301,11 @@ are spoken: 1, the open lease, and 2, paired sessions.
 - **The state** has `harness.tide` (bada-tide §9: `state`, `version`, `features`, `take`, `paired`,
   `conflict`) and the translators' problems.
 - **Tests**: `bada_tide_tests` runs the core, the cryptography against FIPS 180, RFC 4231 and RFC
-  8439, major 2 against ikarosu's keyboard side ported into the test, the key files, and the hub
-  on a `/sys` and `/dev` of its own, where the keyboard is a pseudo-terminal, with the command
-  line's requests on a socket of its own.
+  8439, major 2 against ikarosu's keyboard side ported into the test (forgetting too: freed,
+  waiting through silence, a conflict, `blocked` and an error, cancelled, no slot holding the key),
+  the key files, and the hub on a `/sys` and `/dev` of its own, where the keyboard is a
+  pseudo-terminal, with the command line's requests on a socket of its own (a forget that waits on
+  a conflict, followed, and cancelled).
 
 **Tested** on Arch Linux (Fcitx5, sway) with ikarosu on an HHKB Professional HYBRID Type-S (JIS),
 over USB, on tide major 1, its keymap sending かな and 英数 (`Lang1`, `Lang2`): the lease held,

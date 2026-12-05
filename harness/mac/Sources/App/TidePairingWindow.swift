@@ -71,6 +71,9 @@ final class TidePairingWindow: NSObject, NSWindowDelegate {
             text.stringValue = "\(t.name) isn't connected. Connect it over USB and try again."
         case "cancelled":
             window?.orderOut(nil)
+        case "forgetting":
+            heading.stringValue = "Forget is pending"
+            text.stringValue = "bada is forgetting \(t.name). Cancel Forgetting in the input menu first, then pair."
         default:
             heading.stringValue = "Pairing failed"
             text.stringValue = "\(t.name) answered \(status ?? outcome). Nothing was stored."
@@ -113,6 +116,77 @@ final class TidePairingWindow: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         if running { Tide.cancelPairing() }
         running = false
+        if !TideForgetWindow.shared.isOpen { NSApp.setActivationPolicy(.prohibited) }
+    }
+
+    var isOpen: Bool { window?.isVisible == true }
+}
+
+/// Forget this keyboard (docs/bada-tide-v2.md §3), from the input menu. The helper frees bada's slot
+/// on the keyboard, then drops the key; until then the forget is pending, and this window says why it
+/// waits (once for each reason) and how it ended. **Keep Pairing** cancels it. The window opens on
+/// the user's command; later news shows it again without taking the focus.
+final class TideForgetWindow: NSObject, NSWindowDelegate {
+    static let shared = TideForgetWindow()
+
+    private var window: NSWindow?
+    private let heading = NSTextField(labelWithString: "")
+    private let text = NSTextField(wrappingLabelWithString: "")
+    private var keep = NSButton()
+    private var close = NSButton()
+    private var id: String?
+
+    /// The helper's word on a forget: `done` false while it is pending.
+    func say(_ id: String, name: String, _ message: String, done: Bool) {
+        if window == nil { build() }
+        let first = window?.isVisible != true
+        self.id = id
+        heading.stringValue = done ? "Forget \(name)" : "Forgetting \(name)"
+        text.stringValue = message
+        keep.isHidden = done
+        NSApp.setActivationPolicy(.accessory)   // bada is background-only (as TidePairingWindow)
+        if first { window?.center() }
+        window?.orderFrontRegardless()
+    }
+
+    private func build() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 170), styleMask: [.titled, .closable],
+                              backing: .buffered, defer: false)
+        window.title = "bada-tide"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        heading.font = .boldSystemFont(ofSize: NSFont.systemFontSize + 2)
+        text.preferredMaxLayoutWidth = 400
+        close = NSButton(title: "Close", target: self, action: #selector(closeWindow(_:)))
+        close.keyEquivalent = "\u{1b}"
+        keep = NSButton(title: "Keep Pairing", target: self, action: #selector(keepPairing(_:)))
+        let buttons = NSStackView(views: [NSView(), keep, close])
+        buttons.orientation = .horizontal
+        let stack = NSStackView(views: [heading, text, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        buttons.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
+        window.contentView = stack
+        self.window = window
+    }
+
+    /// Cancels the pending forget: the helper answers, and the window says so.
+    @objc private func keepPairing(_ sender: Any?) {
+        if let id { Tide.keep(id) }
+    }
+
+    /// Closing doesn't stop a pending forget: the input menu can still cancel it.
+    @objc private func closeWindow(_ sender: Any?) {
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if TidePairingWindow.shared.isOpen { return }
         NSApp.setActivationPolicy(.prohibited)
     }
+
+    var isOpen: Bool { window?.isVisible == true }
 }

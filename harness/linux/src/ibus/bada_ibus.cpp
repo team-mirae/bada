@@ -307,7 +307,8 @@ void PropertyActivate(IBusEngine* engine, const gchar* name, guint) {
     using Run = void (bada::TideHub::*)(const std::string&);
     for (const auto& [prefix, run] : {std::pair<std::string, Run>{"tide.pair.", &bada::TideHub::Pair},
                                       {"tide.erase.", &bada::TideHub::UnpairAll},
-                                      {"tide.forget.", &bada::TideHub::Forget}}) {
+                                      {"tide.forget.", &bada::TideHub::Forget},
+                                      {"tide.keep.", &bada::TideHub::CancelForget}}) {
         if (what.rfind(prefix, 0) != 0) continue;
         if (g_tide) (g_tide->*run)(what.substr(prefix.size()));
         return;
@@ -429,8 +430,8 @@ void TideKey(const bada::tide::Link::Key& event) {
 }
 
 // The keyboards' menu (bada-tide §3): for each major-2 translator in the settings folder, Pair and
-// Erase All Pairings while one of its keyboards is connected, Forget while bada has its key, and the
-// last pairing's message. Hidden when there is nothing to pair.
+// Erase All Pairings while one of its keyboards is connected, Forget while bada has its key (Cancel
+// Forgetting while that forget waits), and the last message. Hidden when there is nothing to pair.
 void ShowTide(BadaEngine* e) {
     IBusPropList* list = ibus_prop_list_new();
     auto add = [&](const std::string& key, const std::string& label, bool sensitive) {
@@ -441,10 +442,12 @@ void ShowTide(BadaEngine* e) {
     bool any = false;
     for (const bada::TideHub::Keyboard& k : g_keyboards) {
         if (k.connected) {
-            add("tide.pair." + k.translator, "Pair Keyboard (" + k.name + ")\xE2\x80\xA6", !k.busy);
+            // While a forget is pending, pairing waits for it (§3).
+            add("tide.pair." + k.translator, "Pair Keyboard (" + k.name + ")\xE2\x80\xA6", !k.busy && !k.forgetting);
             add("tide.erase." + k.translator, "Erase All Pairings on " + k.name + "\xE2\x80\xA6", !k.busy);
         }
-        if (k.paired) add("tide.forget." + k.translator, "Forget " + k.name, !k.busy);
+        if (k.forgetting) add("tide.keep." + k.translator, "Cancel Forgetting " + k.name, true);
+        else if (k.paired) add("tide.forget." + k.translator, "Forget " + k.name, !k.busy);
         any = any || k.connected || k.paired;
     }
     if (!g_tide_message.empty()) add("tide.message", g_tide_message, false);

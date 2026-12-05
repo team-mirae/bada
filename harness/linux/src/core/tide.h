@@ -212,8 +212,8 @@ public:
     bool HasKey(const std::string& translator) const { return keys_.count(translator) > 0; }
 
     // Pairing (§3), on the user's action: `erase` false pairs (a new K), true erases every pairing
-    // (`unpair_all`). False if the group has no major-2 translator, a conflict runs, or a pairing
-    // runs already.
+    // (`unpair_all`). False if the group has no major-2 translator, a conflict runs, a pairing runs
+    // already, or (pairing, not erasing) a forget is pending.
     bool StartPair(std::uint64_t now, bool erase);
     bool pairing() const { return pair_.has_value(); }
     struct PairResult {
@@ -227,18 +227,33 @@ public:
     // A pairing that ended since the last call.
     std::optional<PairResult> TakePairResult();
 
-    // Forget this keyboard (§3), once the hub deleted the key: frees the key's slot on the keyboard
-    // with `unpair` (hello, then unpair with the stored slot), then drops the key, on any answer,
-    // when the keyboard can't, or after 5 s. True when the unpair is tried: its end comes back
-    // from TakeForgotten. False: the key is dropped at once (no `unpair` in the translator, a
-    // pairing runs, a conflict, or no key the keyboard knows).
-    bool Forget(std::uint64_t now, const std::string& translator);
+    // Forget this keyboard (§3): frees the key's slot on the keyboard with `unpair` (hello, then
+    // unpair instead of auth), then drops the key. Until then the forget is pending: the key stays,
+    // and no session uses it. It waits through conflicts, `blocked`, silence, another major and
+    // error answers (ForgetWait says why), never on a clock. The key is dropped without freeing
+    // only where that is impossible: no `unpair` in the translator or the keyboard's features. A
+    // pairing that runs goes first. The end comes back from TakeForgotten (and the hub deletes the
+    // key's file then).
+    void Forget(std::uint64_t now, const std::string& translator);
+    // The user cancelled the pending forget: the key is used again as before.
+    void CancelForget();
     bool forgetting() const { return forget_.has_value(); }
+    const std::string& forgetting_translator() const { return forget_->translator; }
     struct Forgotten {
+        enum class How {
+            kFreed,       // unpair ok (or every pairing erased)
+            kNotHeld,     // no slot holds the key: nothing to free
+            kImpossible,  // the keyboard can't unpair one key: it keeps the slot until Erase all
+        } how = How::kFreed;
         std::string translator;
-        bool freed = false;  // the keyboard erased the key's slot
     };
     std::optional<Forgotten> TakeForgotten();
+    // Why the pending forget waits now; nullopt while it goes on (or there is none).
+    struct ForgetWait {
+        enum class Kind { kConflict, kBlocked, kSilent, kPairing, kOtherMajor, kAnswered } kind;
+        std::string detail;  // kConflict: the program's name; kAnswered: the keyboard's status
+    };
+    std::optional<ForgetWait> Waiting() const;
 
     // The translator in use, or being tried.
     const Translator& translator() const { return group_[current_]; }
@@ -270,7 +285,6 @@ private:
     };
     struct ForgetRun {
         std::string translator;
-        std::uint64_t started = 0;
     };
 
     bool V2() const { return translator().major == 2; }
@@ -287,7 +301,7 @@ private:
     std::optional<Bytes> Renew(std::uint64_t now, const Host& host);
     std::optional<Bytes> PairTick(std::uint64_t now);
     void FinishPair(PairResult::Outcome outcome, const std::string& status = {});
-    void Drop(const std::string& why, bool freed);
+    void EndForget(Forgotten::How how, const std::string& why);
     std::optional<Key> ReceivedV1(std::uint64_t now, const Incoming& in);
     std::optional<Key> ReceivedV2(std::uint64_t now, Incoming in);
     std::optional<Key> RunKey(const Incoming& in);
@@ -304,7 +318,9 @@ private:
     std::set<std::string> features_;
     std::string version_;  // the keyboard's, from its hello reply
     int lease_ms_ = 3000;
-    std::string conflict_;
+    std::string conflict_, conflict_name_;
+    std::string error_status_;  // the status that put the link in kError
+    Phase forget_left_ = Phase::kUnsupported;  // why a pending forget's translator was left for another
     std::uint64_t retry_at_ = 0;
     std::optional<Bytes> last_plain_;  // the state last sent
     std::optional<std::uint64_t> last_sent_at_;

@@ -76,7 +76,7 @@ tools\test.ps1 -Registered   # the text service as the registered profile (tools
 | `bada_transcript` | Replays `tools/conformance/transcripts/any-engine.jsonl` and `bada.jsonl` on the linked engine, through the engine wrapper, applying every reply to a plain text field as §6.3 says |
 | `bada_core_tests` | The core, typed into the linked engine: Windows' keys, the settings folder, the key flow, `types`, Caps Lock, two fields and a password field, the mode shared between processes, the published state with its shared-memory block, and `learned.json` |
 | `bada_state_tests` | The state's shared memory, written and read as the text service and a reader do; the window message |
-| `bada_tide_tests` | bada-tide's core: SHA-256, HMAC-SHA-256 and ChaCha20 on their standard vectors (FIPS 180, RFC 4231, RFC 8439), the repository's translators, templates, the deny list (§10), major 1's lease on a clock of its own (`hello`, renewals, take, keys, a quiet keyboard, a conflict, `blocked`, `no-lease`, a keyboard that never answers), and major 2 against a keyboard simulated in the test, a port of ikarosu's: pairing (presence needed, then ok; every slot used; erase; 60 s), the session, a hello reply to someone else's challenge, a state reply that isn't bada's, a replayed event, every slot refusing the key, `blocked`, `unsupported`, and v2 falling back to v1 |
+| `bada_tide_tests` | bada-tide's core: SHA-256, HMAC-SHA-256 and ChaCha20 on their standard vectors (FIPS 180, RFC 4231, RFC 8439), the repository's translators, templates, the deny list (§10), major 1's lease on a clock of its own (`hello`, renewals, take, keys, a quiet keyboard, a conflict, `blocked`, `no-lease`, a keyboard that never answers), and major 2 against a keyboard simulated in the test, a port of ikarosu's: pairing (presence needed, then ok; every slot used; erase; 60 s), the session, a hello reply to someone else's challenge, a state reply that isn't bada's, a replayed event, every slot refusing the key, `blocked`, `unsupported`, v2 falling back to v1, and forgetting (freed, waiting through silence, a conflict, `blocked` and an error, cancelled, erased meanwhile, no slot holding the key) |
 | `bada_tsf_host` | **The text service end to end**, with no desktop: a TSF thread manager and a document on an `ITextStoreACP` of the test's own, the service activated on it, every key fed in through its key event sink, the text read back out of the store. Covers QWERTY muhenkan, the JIS legends, Caps Lock, Korean 2-set (`gks` → 한, Space commits), romaji (`ka` → か), a mode switch and a profile switch through the key table, the menu and its display attributes, 半角/全角 reading the selection, a pair of language keys, a settings error in the state, and the mode shared across two processes |
 
 **TSF works only in an interactive logon.** Over SSH (a service logon, session 0) the thread manager
@@ -265,7 +265,8 @@ majors work: 1, the open lease, and 2, where only a paired harness gets a lease.
   programs see every report.
 - **Pairing** (bada-tide §3), from the input menu (a right click on the indicator), for each
   major-2 translator in the folder: **Pair Keyboard (…)…** and **Erase All Pairings on …** while
-  the keyboard is connected, **Forget …** while bada has its key. The text service hands the command
+  the keyboard is connected, **Forget …** while bada has its key, and **Cancel Forgetting …**
+  (instead of Forget and Pair) while a forget waits. The text service hands the command
   to the helper (`WM_COPYDATA`, `src/core/tide_ipc.h`), which shows a window of its own: "Hold A S D
   F (and nothing else) on the keyboard for 2 seconds.", the translator's `security.pairing`, and
   Cancel; then the outcome (the slot; not confirmed within 60 s; every slot used, which Erase All
@@ -275,10 +276,15 @@ majors work: 1, the open lease, and 2, where only a paired harness gets a lease.
   same keyboard, which is tried again every minute.
 - **The key** is kept in `%LOCALAPPDATA%\bada\tide-keys\<translator id>.bin`: the slot byte and
   the 32 bytes of K, encrypted with DPAPI for the user (`CryptProtectData`). Any program of the same
-  user can still decrypt it. Forget deletes the file, and frees the key's slot on a connected
-  keyboard that can (`unpair`: hello, then unpair, within 5 s); otherwise the keyboard keeps the
-  slot until Erase All Pairings. One key per translator, so two keyboards of the same model share it: pairing the second
-  replaces the first's.
+  user can still decrypt it. One key per translator, so two keyboards of the same model share it:
+  pairing the second replaces the first's.
+- **Forget** (bada-tide §3) frees the key's slot on the keyboard (`unpair`: hello, then unpair
+  instead of auth), then deletes the file. Until the keyboard can be asked (not connected, a
+  conflicting program, `blocked`, no answer, an error answer) the forget waits: the file stays, no
+  session uses the key, and the helper's window says why, once for each reason, without taking the
+  focus after the first. Closing the window cancels nothing; Cancel Forgetting keeps the key. The
+  file goes without freeing only when the translator or the keyboard has no `unpair`. A pending
+  forget lives in the helper: after a restart the keyboard is paired again.
 - **What it takes.** The language keys the key table binds, never Caps Lock, and only while a text
   service of bada has the keyboard focus (its state is published with focus and its program is in
   the foreground). Anywhere else bada takes nothing, and the keys are Windows'.
