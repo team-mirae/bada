@@ -1,7 +1,8 @@
-//! `bada tide pair`, `erase` and `forget` (bada-tide §3): ask the running input method to pair a
-//! keyboard, erase every pairing on it, or forget its key, as its own menu commands would, and pass
-//! on what it says. The command line never opens the keyboard and
-//! never sees the key. On Linux the request goes on the input method's socket,
+//! `bada tide pair`, `erase`, `forget` and `cancel` (bada-tide §3): ask the running input method to
+//! pair a keyboard, erase every pairing on it, forget its key, or cancel a forget that waits, as its
+//! own menu commands would, and pass on what it says. A forget waits until the keyboard can free its
+//! slot: the input method says why (`done` false) until it ends. The command line never opens the
+//! keyboard and never sees the key. On Linux the request goes on the input method's socket,
 //! `$XDG_RUNTIME_DIR/bada/tide.sock`: one JSON line, answered with JSON lines until `done`.
 
 use serde_json::{Value, json};
@@ -14,6 +15,8 @@ pub enum Do {
     Pair,
     Erase,
     Forget,
+    /// Cancels a pending forget: the key is kept.
+    Cancel,
 }
 
 impl Do {
@@ -22,6 +25,7 @@ impl Do {
             "pair" => Some(Do::Pair),
             "erase" => Some(Do::Erase),
             "forget" => Some(Do::Forget),
+            "cancel" => Some(Do::Cancel),
             _ => None,
         }
     }
@@ -31,12 +35,14 @@ impl Do {
             Do::Pair => "pair",
             Do::Erase => "erase",
             Do::Forget => "forget",
+            Do::Cancel => "cancel",
         }
     }
 }
 
 /// Does `what` for `translator`, or for the one keyboard the input method would pick. `say` gets
-/// each message that comes before the last (what to do on the keyboard); the answer has the last.
+/// each message that comes before the last (what to do on the keyboard, or why a forget waits); the
+/// answer has the last.
 pub fn request(what: Do, translator: Option<&str>, say: impl FnMut(&str)) -> Answer {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -178,6 +184,45 @@ mod tests {
         assert_eq!(request, json!({"do": "erase", "translator": "ikarosu"}));
         assert_eq!(Do::parse("forget"), Some(Do::Forget));
         assert_eq!(Do::parse("unpair"), None);
+    }
+
+    #[test]
+    fn a_forget_that_waits_says_why_until_it_ends() {
+        let (path, server) = answering(&[
+            r#"{"message":"Freeing bada's slot on HHKB-Hybrid…","done":false}"#,
+            r#"{"message":"Forget is waiting: HHKB Keymap Tool is running. Quit it to free the keyboard's slot.","done":false}"#,
+            r#"{"message":"bada forgot its key for HHKB-Hybrid, and the keyboard freed its slot.","done":true,"ok":true}"#,
+        ]);
+        let mut said = Vec::new();
+        let answer = ask(&path, Do::Forget, Some("ikarosu"), |m| said.push(m.to_string()));
+        server.join().unwrap();
+        assert_eq!(said.len(), 2);
+        assert!(said[1].starts_with("Forget is waiting: "));
+        assert!(answer.ok);
+        assert_eq!(answer.text, "bada forgot its key for HHKB-Hybrid, and the keyboard freed its slot.");
+        assert_eq!(answer.value["messages"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_forget_cancelled_while_it_waits_is_not_done() {
+        let (path, server) = answering(&[
+            r#"{"message":"Forget is waiting: HHKB-Hybrid isn't connected. Connect it to free its slot.","done":false}"#,
+            r#"{"message":"Forgetting HHKB-Hybrid is cancelled: bada keeps its key.","done":true,"ok":false}"#,
+        ]);
+        let answer = ask(&path, Do::Forget, None, |_| {});
+        server.join().unwrap();
+        assert!(!answer.ok);
+        assert_eq!(answer.problems[0].code, "not-done");
+    }
+
+    #[test]
+    fn cancel_is_asked_for_by_name() {
+        let (path, server) = answering(&[r#"{"message":"Forgetting HHKB-Hybrid is cancelled: bada keeps its key.","done":true,"ok":true}"#]);
+        let answer = ask(&path, Do::Cancel, None, |_| panic!("cancel says only how it ended"));
+        let request: Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+        assert_eq!(request, json!({"do": "cancel"}));
+        assert!(answer.ok);
+        assert_eq!(Do::parse("cancel"), Some(Do::Cancel));
     }
 
     #[test]

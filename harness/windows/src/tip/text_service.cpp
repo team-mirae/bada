@@ -1093,7 +1093,8 @@ void TextService::InitMenu(ITfMenu* menu) {
         add(menu, kMenuNoProfile, L"The engine can't be used", false, false);
     }
     // bada-tide §3: pairing, for each major-2 translator in the folder. Pair and erase need the
-    // keyboard connected; forget needs a key. None while one runs.
+    // keyboard connected; forget needs a key. None while one runs. While a forget waits, its
+    // cancel instead of Forget, and no Pair.
     menu_tide_.clear();
     if (const std::optional<json::Value> status = TideStatus()) {
         const json::Value* list = status->Get("pairing");
@@ -1110,11 +1111,13 @@ void TextService::InitMenu(ITfMenu* menu) {
                 add(menu, kMenuTideFirst + static_cast<UINT>(menu_tide_.size()), text, false, !busy);
                 menu_tide_.push_back({command, id});
             };
+            const bool forgetting = item.GetBool("forgetting");
             if (item.GetBool("connected")) {
-                offer(tide::ipc::Command::kPair, L"Pair Keyboard (" + name + L")\u2026");
+                if (!forgetting) offer(tide::ipc::Command::kPair, L"Pair Keyboard (" + name + L")\u2026");
                 offer(tide::ipc::Command::kUnpairAll, L"Erase All Pairings on " + name + L"\u2026");
             }
-            if (item.GetBool("paired")) offer(tide::ipc::Command::kForget, L"Forget " + name);
+            if (forgetting) offer(tide::ipc::Command::kCancelForget, L"Cancel Forgetting " + name);
+            else if (item.GetBool("paired")) offer(tide::ipc::Command::kForget, L"Forget " + name);
         }
     }
     menu->AddMenuItem(0, TF_LBMENUF_SEPARATOR, nullptr, nullptr, L"", 0, nullptr);

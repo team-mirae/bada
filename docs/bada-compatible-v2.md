@@ -1259,15 +1259,15 @@ and writes the folder above, and installs releases. Everything the settings page
 | `bada learned show` \| `forget` | What was learned from the user's choices (§8.4): the counts, and the weights they make. `forget` deletes `learned.json` |
 | `bada type --profile <id> "<keys>"` | Types on the engine with no text field and prints the result: a way to test a profile or a custom layout |
 | `bada state` | The published state (§6.7), read-only |
-| `bada tide pair` \| `erase` \| `forget` `[<translator>]` | Asks the running input method to pair a connected keyboard, erase every pairing on it, or forget its key ([bada-tide](bada-tide-v2.md) §3), and prints what it says until it is done |
+| `bada tide pair` \| `erase` \| `forget` \| `cancel` `[<translator>]` | Asks the running input method to pair a connected keyboard, erase every pairing on it, forget its key, or cancel a forget that waits ([bada-tide](bada-tide-v2.md) §3), and prints what it says until it is done |
 | `bada schema [settings\|layout\|keys]` | The JSON Schemas |
 
 - **For agents**: every command takes `--json` and answers on stdout, problems included, with a
   non-zero exit code on error; nothing asks a question.
 - **It changes settings, not typing.** The command line can't switch mode or type into an app: the
   state stays read-only from outside. The only requests it sends the input method are `bada
-  tide pair`, `erase` and `forget`, which the input method carries out as its own menu commands
-  (bada-tide §3).
+  tide pair`, `erase`, `forget` and `cancel`, which the input method carries out as its own menu
+  commands (bada-tide §3).
 - **`bada update` replaces a program that sees every key, so: only when asked.** The input method
   never contacts GitHub by itself, not even to look: `bada update` and `bada update --check` are the
   only ways. The download is checked against a signature whose key is in the installed build: each

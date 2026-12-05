@@ -35,7 +35,7 @@ question. A change is checked as the page's host checks it and written only when
 | `bada learned show` \| `forget` | What was learned from the user's choices (§8.4): each profile's counts, and the weight they make for each layout. `forget` deletes `learned.json`; the input method forgets when it sees the file go. Learning itself is `bada settings set engine.henkan.learn true` |
 | `bada type [--profile <id>] "<keys>"` | Types on the engine with no text field, with the folder's settings, layouts, dictionary and what was learned, and prints the text, what is staged (`[…]`) and the menu. Without `--profile`, in muhenkan |
 | `bada state` | The published state (§6.7), or `null` |
-| `bada tide pair` \| `erase` \| `forget` `[<translator>]` | Asks the running input method to pair a keyboard, erase every pairing on it, or forget bada's key for it (bada-tide §3), and prints what it says: what to do on the keyboard, then how it ended. Without a translator: for `pair` and `erase` the one connected keyboard that can be paired, for `forget` the one bada has a key for. Linux only for now |
+| `bada tide pair` \| `erase` \| `forget` \| `cancel` `[<translator>]` | Asks the running input method to pair a keyboard, erase every pairing on it, forget bada's key for it, or cancel a forget that waits (bada-tide §3), and prints what it says: what to do on the keyboard, or why a forget waits ("Forget is waiting: …"), then how it ended. A forget waits until the keyboard can free bada's slot; stopping the command (Ctrl-C) leaves it waiting, and `cancel` keeps the key. Without a translator: for `pair` and `erase` the one connected keyboard that can be paired, for `forget` the one bada has a key for, for `cancel` the one whose forget waits. Linux only for now |
 | `bada schema settings` \| `layout` \| `keys` | The JSON Schemas |
 
 **`type`'s keys**: each character is typed as on a JIS keyboard (`a`, `A` with ⇧, `!` as ⇧1, a space
@@ -98,7 +98,7 @@ prints the `sudo` command.
 | `src/check.rs` | What is wrong with a settings file, a layout or a dictionary, by the engine |
 | `src/keys.rs` | What is wrong with `keys` |
 | `src/state.rs` | The published state, read |
-| `src/tide.rs` | `bada tide pair`, `erase`, `forget`: the request to the input method, and its answers |
+| `src/tide.rs` | `bada tide pair`, `erase`, `forget`, `cancel`: the request to the input method, and its answers |
 | `src/page.rs` | Where the page's files are |
 | `tests/host.rs` | The checks, the folder and the server, end to end |
 

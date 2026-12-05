@@ -27,7 +27,7 @@ checks it.
 |---|---|
 | `Tests/KeyTableCases` | Every case and every sequence of [docs/cases/key-table.json](../../docs/cases/key-table.json) on `KeyTable` and `KeySequencer`, and that the three presets are the cases' own tables |
 | `Tests/Transcript` | [tools/conformance](../../tools/conformance)'s `bada.jsonl` and `any-engine.jsonl`, through the engine wrapper and the reply applier, on a text field in memory: the reply against `expect`, and the field against §6.3 |
-| `Tests/Unit` | The rest of the pure code: the description and the refusal of another `abi.major`, replies, applying one (panic, `ask`), `types`, the settings folder on a real session (learned.json too), the state, the onboarding's file, the folder watcher; bada-tide's translators (major 1 and 2), its crypto against the published vectors and ikarosu's `tools/tide.py`, and the link (`TideLink`) against a keyboard in the test that answers as ikarosu's firmware does: sessions, foreign replies, replayed events, every slot, pairing, v2 to v1 |
+| `Tests/Unit` | The rest of the pure code: the description and the refusal of another `abi.major`, replies, applying one (panic, `ask`), `types`, the settings folder on a real session (learned.json too), the state, the onboarding's file, the folder watcher; bada-tide's translators (major 1 and 2), its crypto against the published vectors and ikarosu's `tools/tide.py`, and the link (`TideLink`) against a keyboard in the test that answers as ikarosu's firmware does: sessions, foreign replies, replayed events, every slot, pairing, forgetting (freed, waiting, cancelled, impossible), v2 to v1 |
 
 `Bada --check` (what `make check` runs) starts no input method: it prints the engine linked in, the
 settings folder as it would be read (`BADA_HOME` moves the folder), the shipped bada-tide
@@ -92,8 +92,17 @@ A tide-2 keyboard needs pairing: the input menu's **Pair Keyboard: …** (with t
 hold A S D F on the keyboard, and only then does the helper send `pair` (every 500 ms, for up to 60 s).
 The key goes in the login Keychain (service `com.teammirae.bada.tide`, account the translator's id),
 where only Bada's own signed program reads it without asking; a build signed by another identity, or
-ad hoc and rebuilt, asks once. **Forget Keyboard: …** deletes it. When every slot on the keyboard is
-used, the window offers **Erase All Pairings…** (A S D F again).
+ad hoc and rebuilt, asks once. When every slot on the keyboard is used, the window offers **Erase All
+Pairings…** (A S D F again).
+
+**Forget Keyboard: …** frees bada's slot on the keyboard (`unpair`), then deletes the key (bada-tide
+§3). Until the keyboard can be asked (the HHKB Keymap Tool runs, the keyboard is unplugged, answers
+`blocked` or nothing), the forget waits: the key stays in the Keychain and is used for nothing. A
+window says why it waits, once for each reason, and how it ended; it comes up again without taking
+the focus. **Keep Pairing** there, or **Cancel Forgetting: …** in the input menu, cancels it, and
+the menu offers no pairing for that keyboard meanwhile. The key is deleted without freeing only when
+the keyboard can't unpair one key. A pending forget ends with the helper: after a restart the
+keyboard is paired again.
 
 The app ships the repository's [tide/](../../tide) translators, off. While a keyboard one of them
 matches is connected (read from the I/O Registry: nothing is sent to it) and the settings folder has
@@ -103,7 +112,8 @@ keyboard's translators (both majors, for ikarosu) to the settings folder's `tide
 `BADA_HOME=<folder> build/Bada.app/Contents/MacOS/Bada --tide-probe` runs the helper from a terminal
 with its notes on stderr. Lines on stdin drive it: `{"state": {"mode": "henkan", "profile": 0,
 "caps": false, "take": ["Lang1"]}}` takes keys, `{"pair": "ikarosu"}` pairs, `{"cancel": true}` stops
-pairing, `{"forget": "ikarosu"}` deletes the key. It talks to the keyboard: quit bada first.
+pairing, `{"forget": "ikarosu"}` forgets the keyboard, `{"keep": "ikarosu"}` cancels a forget that
+waits. It talks to the keyboard: quit bada first.
 
 ## Permissions
 

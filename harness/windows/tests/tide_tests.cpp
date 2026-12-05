@@ -292,6 +292,7 @@ public:
     static constexpr int kSlots = 4;
 
     bool unpair_one = true;  // v2.1's unpair (features 0x71: keys, take, paired, unpair); false: v2.0 (0x31)
+    int unpair_fails = -1;   // unpair one answers this status (ikarosu: 1 when it can't write the slot)
     std::array<std::optional<std::array<std::uint8_t, 32>>, kSlots> slots;
     bool presence = false;  // the user holds A S D F
     bool held = false;
@@ -359,7 +360,9 @@ public:
                 if (in[0] < kSlots && slots[in[0]]) {
                     const auto& k = *slots[in[0]];
                     const crypto::Digest tag = Mac(k, sub == 0x22 ? "tide-unpair" : "tide-auth");
-                    if (crypto::Equal(tag.data(), in + 1, 16) && sub == 0x22) {
+                    if (crypto::Equal(tag.data(), in + 1, 16) && sub == 0x22 && unpair_fails >= 0) {
+                        st = static_cast<std::uint8_t>(unpair_fails);
+                    } else if (crypto::Equal(tag.data(), in + 1, 16) && sub == 0x22) {
                         EndSession();
                         slots[in[0]].reset();
                         st = 0;
@@ -563,11 +566,17 @@ struct Bench {
     std::vector<std::optional<Link::Key>> keys;
     // Replies the keyboard sent, which another program sees too.
     std::vector<Data> seen;
+    const Translator::Conflict* conflict = nullptr;  // a conflicting program runs
+    bool mute = false;                               // the keyboard answers nothing
 
     std::vector<int> Run(std::uint64_t now, int max = 10) {
         std::vector<int> sent;
         for (int i = 0; i < max; ++i) {
-            const std::optional<Data> r = link.Tick(now, nullptr, host);
+            const std::optional<Data> r = link.Tick(now, conflict, host);
+            if (r && mute) {
+                sent.push_back((*r)[3]);
+                break;
+            }
             if (!r) break;
             sent.push_back((*r)[3]);
             if (const std::optional<Data> reply = kb.Handle(*r, static_cast<std::uint32_t>(now))) {
@@ -913,13 +922,15 @@ void V2Forget() {
         link.SetPairing("ikarosu", Pairing{1, k});
         bench.Hold(0, 500);
         Check(link.phase() == Link::Phase::kHeld, "forget: held before");
-        Check(link.Forget("ikarosu", 1000), "forget: the keyboard is asked");
-        Check(link.Paired("ikarosu") && link.Forgetting() && link.Busy(), "forget: the key stays until the keyboard answers");
+        link.Forget("ikarosu", 1000);
+        Check(link.Paired("ikarosu") && link.Forgetting() && !link.Busy(), "forget: the key stays until the keyboard answers");
         const std::vector<int> sent = bench.Run(1000);
         Check(sent == std::vector<int>({0x01, 0x22}), "forget: hello, then unpair");
-        Check(!link.Paired("ikarosu") && !link.Forgetting() && kb.unpairs == 1 && !kb.slots[1] && kb.slots[0] == other,
+        const auto f = link.TakeForgotten();
+        Check(f && f->how == Link::Forgotten::How::kFreed && !link.Paired("ikarosu") && !link.Forgetting() && kb.unpairs == 1 &&
+                  !kb.slots[1] && kb.slots[0] == other,
               "forget: slot 1 only is freed, the key dropped (" + link.TakeNote() + ")");
-        Check(link.TakeKeyChanges().empty(), "forget: the helper deleted the key already");
+        Check(link.TakeKeyChanges().empty(), "forget: the helper deletes the key's file on TakeForgotten");
         Check(bench.Run(1250).empty() && link.phase() == Link::Phase::kUnpaired, "forget: unpaired after");
         kb.presence = true;
         Check(link.Pair("ikarosu", 2000), "forget: pairing again starts");
@@ -929,7 +940,7 @@ void V2Forget() {
               "forget: pairing again takes slot 1");
     }
     {
-        // A v2.0 keyboard has no unpair one: the key is dropped, the slot kept.
+        // A v2.0 keyboard has no unpair one: freeing is impossible, so the key is dropped, the slot kept.
         Keyboard kb;
         kb.unpair_one = false;
         Link link({FromFile("/tide/ikarosu.json")}, Counting());
@@ -938,35 +949,139 @@ void V2Forget() {
         link.SetPairing("ikarosu", Pairing{2, k});
         bench.Hold(0, 500);
         Check(link.phase() == Link::Phase::kHeld, "forget, v2.0: held before");
-        Check(link.Forget("ikarosu", 1000), "forget, v2.0: the keyboard is asked (hello)");
+        link.Forget("ikarosu", 1000);
         Check(bench.Run(1000) == std::vector<int>{0x01}, "forget, v2.0: hello only");
-        Check(!link.Paired("ikarosu") && kb.slots[2] == k && kb.unpairs == 0, "forget, v2.0: key dropped, slot kept, no unpair");
+        const auto f = link.TakeForgotten();
+        Check(f && f->how == Link::Forgotten::How::kImpossible && !link.Paired("ikarosu") && kb.slots[2] == k && kb.unpairs == 0,
+              "forget, v2.0: impossible: key dropped, slot kept, no unpair");
     }
     {
-        // No answer (unplugged): dropped after 5 s.
+        // No answer: the forget waits through §5's retries; the key is never dropped on a clock.
+        Keyboard kb;
+        Link link({FromFile("/tide/ikarosu.json")}, Counting());
+        Bench bench{link, kb, {}, {}, {}};
+        bench.mute = true;
+        kb.slots[0] = k;
+        link.SetPairing("ikarosu", Pairing{0, k});
+        link.Forget("ikarosu", 0);
+        bench.Hold(0, 30000);
+        const auto w = link.Waiting();
+        Check(link.Paired("ikarosu") && link.Forgetting() && !link.TakeForgotten() && w &&
+                  w->kind == Link::ForgetWait::Kind::kSilent,
+              "forget, no answer: the key is kept, silent");
+        bench.mute = false;
+        bench.Hold(30250, 70000);
+        const auto f = link.TakeForgotten();
+        Check(f && f->how == Link::Forgotten::How::kFreed && !kb.slots[0], "forget, no answer: freed once the keyboard answers");
+    }
+    {
+        // A conflicting program: nothing is sent, the key kept; once it quits, freed.
+        const Translator v2 = FromFile("/tide/ikarosu.json");
+        Keyboard kb;
+        Link link({v2}, Counting());
+        Bench bench{link, kb, {}, {}, {}};
+        kb.slots[3] = k;
+        link.SetPairing("ikarosu", Pairing{3, k});
+        bench.Hold(0, 500);
+        bench.conflict = &v2.conflicts[0];
+        bench.Hold(750, 1000);
+        link.Forget("ikarosu", 1000);
+        const int unpairs = kb.unpairs, auths = kb.auths;
+        bench.Hold(1250, 120000);
+        const auto w = link.Waiting();
+        Check(kb.unpairs == unpairs && kb.auths == auths && link.Paired("ikarosu") && w &&
+                  w->kind == Link::ForgetWait::Kind::kConflict && w->detail == "HHKB Keymap Tool",
+              "forget, conflict: nothing sent, the key kept, the program named");
+        Check(!link.Pair("ikarosu", 120000), "forget: no pairing while it is pending");
+        bench.conflict = nullptr;
+        bench.Hold(120250, 121500);
+        const auto f = link.TakeForgotten();
+        Check(f && f->how == Link::Forgotten::How::kFreed && !kb.slots[3] && !link.Paired("ikarosu"),
+              "forget, conflict: freed once the program quit");
+    }
+    {
+        // Cancelled while it waits: the key is used again, the session comes back.
+        const Translator v2 = FromFile("/tide/ikarosu.json");
+        Keyboard kb;
+        Link link({v2}, Counting());
+        Bench bench{link, kb, {}, {}, {}};
+        kb.slots[0] = k;
+        link.SetPairing("ikarosu", Pairing{0, k});
+        bench.conflict = &v2.conflicts[0];
+        link.Forget("ikarosu", 0);
+        bench.Hold(0, 1000);
+        Check(link.phase() == Link::Phase::kConflict && link.take().empty(), "forget, cancel: pending, nothing taken");
+        link.CancelForget();
+        bench.conflict = nullptr;
+        bench.Hold(1250, 2500);
+        Check(link.phase() == Link::Phase::kHeld && link.Paired("ikarosu") && !link.Forgetting() && !link.TakeForgotten() &&
+                  kb.slots[0] && !link.Waiting(),
+              "forget, cancel: the key kept, held again");
+    }
+    {
+        // blocked: it waits; erasing every pairing may run, and ends the forget.
+        Keyboard kb;
+        Link link({FromFile("/tide/ikarosu.json")}, Counting());
+        Bench bench{link, kb, {}, {}, {}};
+        kb.slots[0] = k;
+        link.SetPairing("ikarosu", Pairing{0, k});
+        bench.Hold(0, 500);
+        kb.OtherCommand(600);
+        link.Forget("ikarosu", 750);
+        bench.Hold(750, 2500);
+        const auto w = link.Waiting();
+        Check(w && w->kind == Link::ForgetWait::Kind::kBlocked && link.Paired("ikarosu"), "forget, blocked: it waits, the key kept");
+        kb.presence = true;
+        Check(link.UnpairAll("ikarosu", 2600), "forget: an erase may run");
+        const auto p = link.Waiting();
+        Check(p && p->kind == Link::ForgetWait::Kind::kPairing, "forget: the erase goes first");
+        bench.Hold(2750, 4000);
+        const auto f = link.TakeForgotten();
+        Check(f && f->how == Link::Forgotten::How::kFreed && !link.Forgetting() && !link.Paired("ikarosu"),
+              "forget: erasing every pairing ends it");
+    }
+    {
+        // An error answer (the keyboard couldn't write the slot): pending, again a minute later.
+        Keyboard kb;
+        Link link({FromFile("/tide/ikarosu.json")}, Counting());
+        Bench bench{link, kb, {}, {}, {}};
+        kb.slots[1] = k;
+        kb.unpair_fails = 1;
+        link.SetPairing("ikarosu", Pairing{1, k});
+        link.Forget("ikarosu", 0);
+        bench.Hold(0, 30000);
+        const auto w = link.Waiting();
+        Check(w && w->kind == Link::ForgetWait::Kind::kAnswered && w->detail == "unsupported" && link.Paired("ikarosu") &&
+                  kb.unpairs == 1,
+              "forget, an error answer: the key kept, the status named");
+        kb.unpair_fails = -1;
+        bench.Hold(30250, 61000);
+        const auto f = link.TakeForgotten();
+        Check(f && f->how == Link::Forgotten::How::kFreed && !kb.slots[1], "forget, an error answer: freed when tried again");
+    }
+    {
+        // No slot holds the key: each is tried, then the key goes, with nothing to free.
+        Keyboard kb;
+        Link link({FromFile("/tide/ikarosu.json")}, Counting());
+        Bench bench{link, kb, {}, {}, {}};
+        link.SetPairing("ikarosu", Pairing{2, k});
+        link.Forget("ikarosu", 0);
+        bench.Hold(0, 5000);
+        const auto f = link.TakeForgotten();
+        Check(f && f->how == Link::Forgotten::How::kNotHeld && !link.Paired("ikarosu") && kb.unpairs == 4,
+              "forget, no slot holds the key: each tried once, then dropped (" + std::to_string(kb.unpairs) + ")");
+    }
+    {
+        // The same key again from the helper changes nothing; none ends it here.
         Keyboard kb;
         Link link({FromFile("/tide/ikarosu.json")}, Counting());
         link.SetPairing("ikarosu", Pairing{0, k});
-        Check(link.Forget("ikarosu", 0), "forget, no answer: the keyboard is asked");
-        int unpairs = 0;
-        for (std::uint64_t t = 0; t <= 4750; t += 250) {
-            if (const auto r = link.Tick(t, nullptr, {})) unpairs += (*r)[3] == 0x22;
-        }
-        Check(link.Paired("ikarosu"), "forget, no answer: the key is kept for 5 s");
-        for (std::uint64_t t = 5000; t <= 6000; t += 250) {
-            if (const auto r = link.Tick(t, nullptr, {})) unpairs += (*r)[3] == 0x22;
-        }
-        Check(!link.Paired("ikarosu") && !link.Forgetting() && unpairs == 0, "forget, no answer: dropped after 5 s");
-    }
-    {
-        // The helper's no-key doesn't cut it short; pairing before the answer drops the key at once.
-        Keyboard kb;
-        Link link({FromFile("/tide/ikarosu.json")}, Counting());
+        link.Forget("ikarosu", 0);
         link.SetPairing("ikarosu", Pairing{0, k});
-        Check(link.Forget("ikarosu", 0), "forget, then pair: asked");
+        Check(link.Paired("ikarosu") && link.Forgetting(), "forget: the same key again changes nothing");
         link.SetPairing("ikarosu", std::nullopt);
-        Check(link.Paired("ikarosu") && link.Forgetting(), "forget: the helper's no-key waits for the end");
-        Check(link.Pair("ikarosu", 100) && !link.Paired("ikarosu") && !link.Forgetting(), "forget, then pair: the key went");
+        Check(!link.Paired("ikarosu") && !link.Forgetting() && !link.TakeForgotten(),
+              "forget: the key removed elsewhere: nothing left to forget here");
         // A translator without unpair: the key goes at once.
         std::string text = ReadFile(std::string(BADA_ROOT) + "/tide/ikarosu.json"), why;
         bool denied = false;
@@ -974,7 +1089,10 @@ void V2Forget() {
         text.erase(cut, text.find("\"hello\"") - cut);
         Link old({*Translator::Parse(text, &why, &denied)}, Counting());
         old.SetPairing("ikarosu", Pairing{0, k});
-        Check(!old.Forget("ikarosu", 0) && !old.Paired("ikarosu"), "forget, no unpair in the translator: dropped at once");
+        old.Forget("ikarosu", 0);
+        const auto f = old.TakeForgotten();
+        Check(f && f->how == Link::Forgotten::How::kImpossible && !old.Paired("ikarosu"),
+              "forget, no unpair in the translator: dropped at once");
     }
 }
 
@@ -1048,7 +1166,7 @@ void V2Group() {
 
 void Commands() {
     using ipc::Command;
-    for (Command c : {Command::kPair, Command::kUnpairAll, Command::kForget}) {
+    for (Command c : {Command::kPair, Command::kUnpairAll, Command::kForget, Command::kCancelForget}) {
         Check(ipc::UnpackCommand(ipc::PackCommand(c)) == c, "a command word");
     }
     Check(!ipc::UnpackCommand(0x12345601) && !ipc::UnpackCommand(ipc::kCommandTag | 9), "not a command");

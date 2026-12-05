@@ -11,10 +11,12 @@ import Security
 /// sends still go out. A plain run loop gets every report.
 ///
 /// Lines on stdin, from the input method (JSON): `{"state": {"mode", "profile", "caps", "take"}}`,
-/// `{"reload": true}`, `{"pair": id}`, `{"erase": id}`, `{"forget": id}`, `{"cancel": true}`. Lines on
-/// stdout: `{"key": {"code", "down", "mods"}}`, `{"status": {"links", "available", "problems",
-/// "pairable"}}` and `{"pairing": {"translator", "outcome", "slot"}}`. stdin closing (the input method
-/// quit) ends the helper, and with it every lease.
+/// `{"reload": true}`, `{"pair": id}`, `{"erase": id}`, `{"forget": id}`, `{"cancel": true}`,
+/// `{"keep": id}` (cancels a pending forget). Lines on stdout: `{"key": {"code", "down", "mods"}}`,
+/// `{"status": {"links", "available", "problems", "pairable", "forgetting"}}`, `{"pairing":
+/// {"translator", "outcome", "slot"}}` and `{"forget": {"translator", "name", "message", "done",
+/// "ok"}}`. stdin closing (the input method quit) ends the helper, and with it every lease, and a
+/// pending forget (bada-tide §3: the key stays).
 enum TideHelper {
     /// One matched keyboard.
     final class Device {
@@ -46,6 +48,10 @@ enum TideHelper {
     static var host = TideHost()
 
     private static var translators: [TideTranslator] = []
+    /// Pending forgets (bada-tide §3), by translator id: what the user was last told about it.
+    private static var forgetting: [String: String] = [:]
+    /// The keyboards' USB names, by translator id, as last seen: a forget can outlast the keyboard.
+    private static var names: [String: String] = [:]
     private(set) static var problems: [Problem] = []
     private static var devices: [Device] = []
     private static var managers: [IOHIDManager] = []
@@ -83,6 +89,8 @@ enum TideHelper {
         let changed = found.map { "\($0.id)@\($0.major)" } != translators.map { "\($0.id)@\($0.major)" }
         translators = found
         self.problems = problems
+        // A translator turned off takes its pending forget with it: the key stays (§3, §11).
+        forgetting = forgetting.filter { f in found.contains { $0.id == f.key && $0.isPaired } }
         if changed { restart() }
         reportStatus()
     }
@@ -151,6 +159,10 @@ enum TideHelper {
         for t in candidates where t.isPaired { keys[t.id] = TideKeychain.read(t.id) }
         let d = Device(device: device, link: TideLink(candidates: candidates, keys: keys, random: TideKeychain.random))
         devices.append(d)
+        for t in candidates where t.isPaired {
+            if let n = d.name { names[t.id] = n }
+            if forgetting[t.id] != nil { d.link.forget(t.id, now: now) }   // a forget that waited for the keyboard
+        }
         IOHIDDeviceScheduleWithRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         note("tide: keyboard connected (\(candidates.map(\.id).joined(separator: ", ")))")
         tick()
@@ -202,6 +214,7 @@ enum TideHelper {
     static func tick() {
         let running = running
         for d in devices { step(d, running: running) }
+        tellForgets()
         reportStatus()   // only when it changed
     }
 
@@ -209,6 +222,7 @@ enum TideHelper {
         d.link.receive(report, now: now)
         // Answer at once (auth after hello, the first state after auth), not at the next tick.
         step(d, running: running)
+        tellForgets()
         reportStatus()
     }
 
@@ -239,6 +253,90 @@ enum TideHelper {
             note("tide: \(id): pairing: \(o["outcome"] ?? "")")
             emit(["pairing": o])
         }
+        if let (id, how) = link.forgot {
+            link.forgot = nil
+            forgot(id, how, by: d)
+        }
+    }
+
+    // MARK: Forget this keyboard (bada-tide §3)
+
+    private static func name(_ id: String) -> String { names[id] ?? id }
+
+    private static func sayForget(_ id: String, _ message: String, done: Bool, ok: Bool = false) {
+        note("tide: \(id): forget: \(message)")
+        emit(["forget": ["translator": id, "name": name(id), "message": message, "done": done, "ok": ok]])
+    }
+
+    /// The user asked to forget a keyboard: it is pending until its slot is freed (or can't be).
+    private static func forget(_ id: String) {
+        guard let t = translators.first(where: { $0.id == id && $0.isPaired }) else { return }
+        guard forgetting[id] == nil else { return }   // pending already: it goes on
+        let links = devices.filter { $0.link.keys[id] != nil }
+        guard !links.isEmpty || TideKeychain.read(id) != nil else {
+            sayForget(id, "bada has no key for \(name(id)): nothing to forget.", done: true, ok: true)
+            return
+        }
+        guard t.unpair != nil else {
+            // Freeing one slot is impossible with this translator: the key goes now.
+            TideKeychain.delete(id)
+            for d in devices { d.link.keyGone(id, now: now) }
+            sayForget(id, "bada forgot its key for \(name(id)). The keyboard keeps its slot until Erase All Pairings.", done: true, ok: true)
+            return
+        }
+        forgetting[id] = ""
+        sayForget(id, "Freeing bada's slot on \(name(id))…", done: false)
+        for d in links {
+            d.link.forget(id, now: now)
+            drain(d)
+        }
+        tick()
+    }
+
+    /// Cancel a pending forget: the key is used again as before.
+    private static func keep(_ id: String) {
+        guard forgetting.removeValue(forKey: id) != nil else { return }
+        for d in devices where d.link.forgetting == id { d.link.cancelForget(now: now) }
+        sayForget(id, "Forgetting \(name(id)) is cancelled: bada keeps its key, and the keyboard stays paired.", done: true)
+        tick()
+    }
+
+    /// A link ended a forget: the key is gone (drain deleted it from the Keychain).
+    private static func forgot(_ id: String, _ how: TideLink.Forgot, by d: Device) {
+        let pending = forgetting.removeValue(forKey: id) != nil
+        for other in devices where other !== d { other.link.keyGone(id, now: now) }
+        let message: String
+        switch how {
+        case .freed: message = "bada forgot its key for \(name(id)), and the keyboard freed its slot."
+        case .notHeld: message = "bada forgot its key for \(name(id)). The keyboard no longer had it: there was no slot to free."
+        case .impossible: message = "bada forgot its key for \(name(id)). The keyboard can't free one slot: it keeps it until Erase All Pairings."
+        }
+        if pending { sayForget(id, message, done: true, ok: true) } else { note("tide: \(id): \(message)") }
+    }
+
+    /// Why each pending forget waits: told once for each reason (bada-tide §3).
+    private static func tellForgets() {
+        for (id, told) in forgetting {
+            let links = devices.filter { $0.link.forgetting == id }
+            let why: String?
+            if links.isEmpty {
+                why = "\(name(id)) isn't connected. Connect it to free its slot."
+            } else {
+                why = links.lazy.compactMap(\.link.forgetWait).first.map { wait in
+                    switch wait {
+                    case .conflict(let program): return "\(program) is running. Quit it to free the keyboard's slot."
+                    case .blocked: return "the keyboard refuses bada-tide for now (another program used its channel, or tide is off in its current mode). bada tries again by itself."
+                    case .silent: return "the keyboard doesn't answer. bada tries again by itself."
+                    case .pairing: return "a pairing or an erase runs on the keyboard."
+                    case .otherMajor: return "the keyboard doesn't speak bada-tide 2 now. bada tries again by itself."
+                    case .answered(let status): return "the keyboard answered \(status). bada tries again in a minute."
+                    }
+                }
+            }
+            guard let why, why != told else { continue }
+            forgetting[id] = why
+            sayForget(id, "Forget is waiting: " + why + " Until then bada keeps the key and doesn't use it. If bada quits first, the keyboard stays paired.", done: false)
+        }
     }
 
     // MARK: The pipe to the input method
@@ -256,12 +354,14 @@ enum TideHelper {
             d.link.pairable.map { t in
                 // The keyboard's own USB name (HHKB-Hybrid), short enough for a menu; the translator's
                 // name says much more than a menu item can hold.
-                ["translator": t.id, "name": d.name ?? t.id, "pairing": t.pairing, "paired": d.link.keys[t.id] != nil] as [String: Any]
+                ["translator": t.id, "name": d.name ?? t.id, "pairing": t.pairing, "paired": d.link.keys[t.id] != nil,
+                 "forgetting": forgetting[t.id] != nil] as [String: Any]
             }
         }
         let status: [String: Any] = ["links": devices.map(\.link.published),
                                      "available": Set(devices.flatMap(\.link.availableKeys)).sorted(),
-                                     "problems": problems.map(\.json), "pairable": pairable]
+                                     "problems": problems.map(\.json), "pairable": pairable,
+                                     "forgetting": forgetting.keys.sorted().map { ["translator": $0, "name": name($0)] }]
         guard let text = JSON.text(status), text != lastStatus else { return }
         lastStatus = text
         emit(["status": status])
@@ -274,7 +374,9 @@ enum TideHelper {
         // Pairing and erasing: only ever on the user's action in the input method (bada-tide §3).
         for (verb, erase) in [("pair", false), ("erase", true)] {
             guard let id = o[verb] as? String else { continue }
-            if let d = devices.first(where: { $0.link.pairable.contains { $0.id == id } }) {
+            if !erase && forgetting[id] != nil {
+                emit(["pairing": ["translator": id, "outcome": "forgetting"]])   // cancel the forget first (§3)
+            } else if let d = devices.first(where: { $0.link.pairable.contains { $0.id == id } }) {
                 d.link.startPairing(id, erase: erase, now: now)
                 drain(d)
                 step(d, running: running)
@@ -285,10 +387,8 @@ enum TideHelper {
         if o["cancel"] as? Bool == true {
             for d in devices where d.link.isPairing { d.link.cancelPairing(now: now); drain(d) }
         }
-        if let id = o["forget"] as? String {
-            TideKeychain.delete(id)
-            for d in devices { d.link.forget(id, now: now); d.link.stored = [] }
-        }
+        if let id = o["forget"] as? String { forget(id) }
+        if let id = o["keep"] as? String { keep(id) }
         if let s = o["state"] as? [String: Any] {
             var h = TideHost()
             h.mode = Mode(rawValue: s["mode"] as? String ?? "") ?? .muhenkan

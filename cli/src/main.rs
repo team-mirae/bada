@@ -35,7 +35,9 @@ bada, the command line (every command takes --json: one JSON object on stdout, e
   bada learned show | forget                    what was learned from your choices; forget it
   bada type [--profile <id>] \"<keys>\"          type on the engine with no text field
   bada state                                    the input method's published state
-  bada tide pair | erase | forget [<translator>]   ask the input method to pair a keyboard, erase its pairings, or forget its key
+  bada tide pair | erase | forget | cancel [<translator>]
+                                                ask the input method to pair a keyboard, erase its pairings,
+                                                forget its key, or cancel a forget that waits
   bada schema settings | layout | keys
 ";
 

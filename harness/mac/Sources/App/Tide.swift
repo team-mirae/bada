@@ -25,8 +25,12 @@ enum Tide {
     struct Pairable: Equatable {
         var id, name, pairing: String
         var paired: Bool
+        /// A forget of its key is pending (bada-tide §3).
+        var forgetting = false
     }
     private(set) static var pairable: [Pairable] = []
+    /// The pending forgets, connected or not: the input menu can cancel each.
+    private(set) static var forgetting: [(id: String, name: String)] = []
     private(set) static var problems: [Problem] = []
 
     static var folder: URL { Bada.folder.appendingPathComponent("tide") }
@@ -97,6 +101,7 @@ enum Tide {
         let had = !published.isEmpty || !availableKeys.isEmpty
         published = []
         pairable = []
+        forgetting = []
         availableKeys = []
         problems = []
         if had {
@@ -110,6 +115,8 @@ enum Tide {
     static func erase(_ id: String) { send(["erase": id]) }
     static func cancelPairing() { send(["cancel": true]) }
     static func forget(_ id: String) { send(["forget": id]) }
+    /// Cancels a pending forget: the key is kept.
+    static func keep(_ id: String) { send(["keep": id]) }
 
     private static func send(_ object: [String: Any]) {
         guard let input, let line = JSON.text(object) else { return }
@@ -142,11 +149,20 @@ enum Tide {
             if let p = o["pairing"] as? [String: Any], let id = p["translator"] as? String {
                 TidePairingWindow.shared.outcome(id, p["outcome"] as? String ?? "", slot: p["slot"] as? Int, status: p["status"] as? String)
             }
+            if let f = o["forget"] as? [String: Any], let id = f["translator"] as? String {
+                DiagnosticLog.note("tide: \(id): forget: \(f["message"] as? String ?? "")")
+                TideForgetWindow.shared.say(id, name: f["name"] as? String ?? id, f["message"] as? String ?? "", done: f["done"] as? Bool ?? true)
+            }
             if let s = o["status"] as? [String: Any] {
                 published = s["links"] as? [[String: Any]] ?? []
                 pairable = (s["pairable"] as? [[String: Any]] ?? []).compactMap {
                     guard let id = $0["translator"] as? String else { return nil }
-                    return Pairable(id: id, name: $0["name"] as? String ?? id, pairing: $0["pairing"] as? String ?? "", paired: $0["paired"] as? Bool ?? false)
+                    return Pairable(id: id, name: $0["name"] as? String ?? id, pairing: $0["pairing"] as? String ?? "", paired: $0["paired"] as? Bool ?? false,
+                                    forgetting: $0["forgetting"] as? Bool ?? false)
+                }
+                forgetting = (s["forgetting"] as? [[String: Any]] ?? []).compactMap {
+                    guard let id = $0["translator"] as? String else { return nil }
+                    return (id, $0["name"] as? String ?? id)
                 }
                 availableKeys = Set(s["available"] as? [String] ?? [])
                 problems = (s["problems"] as? [[String: Any]] ?? []).map {

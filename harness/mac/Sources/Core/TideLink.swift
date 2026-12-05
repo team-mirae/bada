@@ -28,6 +28,21 @@ final class TideLink {
         case failed(String)
     }
 
+    /// Why a pending forget waits (§3): it goes on by itself once the reason is gone.
+    enum ForgetWait: Equatable {
+        case conflict(String)   // the program's name (§7)
+        case blocked, silent, pairing
+        case otherMajor         // the keyboard answered `unsupported` to tide 2's hello
+        case answered(String)   // the keyboard answered unpair (or hello) with this status
+    }
+
+    /// How a forget ended (§3): the key goes in each case.
+    enum Forgot: Equatable {
+        case freed        // unpair ok (or every pairing erased)
+        case notHeld      // no slot holds the key: nothing to free
+        case impossible   // no `unpair` in the translator or the keyboard: it keeps the slot
+    }
+
     struct KeyEvent: Equatable {
         var code: String
         var down: Bool
@@ -47,6 +62,10 @@ final class TideLink {
     /// The keyboard's tide version, from its last `hello` reply.
     private(set) var version: String?
     private(set) var conflict: String?
+    private var conflictName = ""
+    private var forgetLeft = Phase.unsupported
+    /// The status of the last answer that put the link in `error`.
+    private var lastStatus = ""
     /// The keys taken now (§6).
     private(set) var take: Set<String> = []
 
@@ -57,6 +76,8 @@ final class TideLink {
     var stored: [(id: String, key: TideKey?)] = []
     /// The latest pairing outcome, by translator id.
     var outcome: (id: String, outcome: Outcome)?
+    /// A forget that ended, by translator id.
+    var forgot: (id: String, how: Forgot)?
 
     // The lease and its retries.
     private var leaseMs = 3000
@@ -95,8 +116,9 @@ final class TideLink {
         var lastSent: TimeInterval
     }
     private var pairing: Pairing?
-    /// Forget this keyboard (§3): the translator whose slot is being freed, and since when.
-    private var forgetting: (id: String, started: TimeInterval)?
+    /// Forget this keyboard (§3): the translator whose key is being forgotten. While set, the key is
+    /// used for nothing else: its session's `auth` is `unpair`, and nothing is taken.
+    private(set) var forgetting: String?
 
     init(candidates: [TideTranslator], keys: [String: TideKey], random: @escaping (Int) -> [UInt8]) {
         precondition(!candidates.isEmpty)
@@ -133,7 +155,9 @@ final class TideLink {
         endSession()
         unanswered = 0
         lastSentAt = -.infinity
-        guard let i = candidates.indices.first(where: { $0 >= from && usable(candidates[$0]) }) else {
+        // A pending forget tries its own translator first (§3).
+        let forgetIndex = from == 0 ? forgetting.flatMap { f in candidates.firstIndex { $0.id == f && usable($0) } } : nil
+        guard let i = forgetIndex ?? candidates.indices.first(where: { $0 >= from && usable(candidates[$0]) }) else {
             if from == 0 || !candidates.contains(where: usable) {
                 phase = .unpaired   // only major-2 translators, and no key the keyboard knows
                 index = candidates.firstIndex(where: \.isPaired) ?? 0
@@ -151,6 +175,8 @@ final class TideLink {
     /// When a major-2 translator is left out for want of a key, the link is unpaired: the user is
     /// told to pair, and a major-1 translator is still tried again a minute later.
     private func next(_ why: Phase, now: TimeInterval) {
+        // Why a pending forget's translator was left, while another is tried (§3).
+        if forgetting == translator.id { forgetLeft = why }
         if !restart(from: index + 1, now: now) {
             if phase != .unpaired { phase = candidates.contains(where: { $0.isPaired && !usable($0) }) ? .unpaired : why }
             retryAt = now + 60
@@ -191,9 +217,10 @@ final class TideLink {
 
     // MARK: Keys and pairing (§3)
 
-    /// The user asked to pair (or, `erase`, to erase every pairing on the keyboard).
+    /// The user asked to pair (or, `erase`, to erase every pairing on the keyboard). Pairing waits
+    /// for a pending forget to end or be cancelled (§3); erasing may run, and its `ok` ends it.
     func startPairing(_ id: String, erase: Bool, now: TimeInterval) {
-        guard let t = candidates.first(where: { $0.id == id && $0.isPaired }) else { return }
+        guard let t = candidates.first(where: { $0.id == id && $0.isPaired }), erase || forgetting == nil else { return }
         endSession()
         index = candidates.firstIndex { $0.id == t.id }!
         phase = .pairing
@@ -206,30 +233,66 @@ final class TideLink {
         finish(p.id, .cancelled, now: now)
     }
 
-    /// Forget this keyboard (§3): frees the harness's slot with `unpair` where the keyboard can,
-    /// then drops the key. Without `unpair` (or while pairing) the key is dropped at once.
+    /// Forget this keyboard (§3): frees the harness's slot with `unpair`, then drops the key. Until
+    /// then the forget is pending, and the key is used for nothing else. The key is dropped without
+    /// freeing only where that is impossible: no `unpair` in the translator, or in the keyboard's
+    /// features. A pairing that runs goes first; the forget starts when it ends.
     func forget(_ id: String, now: TimeInterval) {
-        guard keys[id] != nil else { return }
-        guard pairing == nil, forgetting == nil, !rejected.contains(id),
-              let i = candidates.firstIndex(where: { $0.id == id && $0.isPaired && $0.unpair != nil }) else {
-            drop(id, now: now)
+        guard keys[id] != nil, forgetting != id, let t = candidates.first(where: { $0.id == id && $0.isPaired }) else { return }
+        guard t.unpair != nil else {
+            end(id, .impossible, note: "the translator has no unpair; the keyboard keeps the slot until Erase all pairings", now: now)
             return
         }
-        endSession()
-        index = i
-        phase = .connecting
-        slot = keys[id]!.slot
-        unanswered = 0
-        lastSentAt = -.infinity
-        forgetting = (id, now)
+        guard !rejected.contains(id) else {
+            end(id, .notHeld, note: "no slot on the keyboard holds bada's key; nothing to free", now: now)
+            return
+        }
+        forgetting = id
+        notes.append("\(id): freeing bada's slot on the keyboard")
+        if pairing == nil { restart(from: 0, now: now) }
     }
 
-    /// Drops the key, and starts again without it.
-    private func drop(_ id: String, note: String? = nil, now: TimeInterval) {
-        if let note { notes.append("\(id): \(note)") }
+    /// The user cancelled a pending forget: the key is used again as before.
+    func cancelForget(now: TimeInterval) {
+        guard forgetting != nil else { return }
         forgetting = nil
+        if pairing == nil { restart(from: 0, now: now) }
+    }
+
+    /// The key went elsewhere (a forget that another keyboard of the same model ended).
+    func keyGone(_ id: String, now: TimeInterval) {
+        guard keys[id] != nil else { return }
         keys[id] = nil
+        rejected.remove(id)
+        if forgetting == id { forgetting = nil }
+        if pairing == nil { restart(from: 0, now: now) }
+    }
+
+    /// Why the pending forget waits now; nil while it goes on (or there is none).
+    var forgetWait: ForgetWait? {
+        guard let f = forgetting else { return nil }
+        if pairing != nil { return .pairing }
+        switch phase {
+        case .conflict: return .conflict(conflictName)
+        case .blocked: return .blocked
+        case .silent: return .silent
+        case .unsupported: return .otherMajor
+        case .error: return .answered(lastStatus)
+        case .connecting, .held:
+            guard translator.id != f else { return nil }
+            return forgetLeft == .silent ? .silent : forgetLeft == .error ? .answered(lastStatus) : .otherMajor
+        case .unpaired, .pairing: return nil
+        }
+    }
+
+    /// A forget ends: the key goes, and the link starts again without it.
+    private func end(_ id: String, _ how: Forgot, note: String, now: TimeInterval) {
+        notes.append("\(id): \(note)")
+        if forgetting == id { forgetting = nil }
+        keys[id] = nil
+        rejected.remove(id)
         stored.append((id, nil))
+        forgot = (id, how)
         if pairing == nil { restart(from: 0, now: now) }
     }
 
@@ -256,10 +319,6 @@ final class TideLink {
             outstanding = (p.erase ? "unpair" : "pair", now)
             return r
         }
-        if let f = forgetting, now - f.started > 5 {
-            drop(f.id, note: "no answer to unpair; the keyboard keeps the slot until Erase all pairings", now: now)
-            return nil
-        }
         // §7: a conflicting program runs: no hello, no renewal (the lease runs out by itself).
         if let c = candidates.lazy.flatMap(\.conflicts).first(where: { !running.isDisjoint(with: $0.bundleIDs) }) {
             if phase != .conflict || conflict != c.id {
@@ -267,6 +326,7 @@ final class TideLink {
                 endSession()
                 phase = .conflict
                 conflict = c.id
+                conflictName = c.name
             }
             return nil
         }
@@ -308,15 +368,16 @@ final class TideLink {
             return renew(now: now, host: host, canSend: canSend)
         }
         guard canSend else { return nil }
-        if let f = forgetting, authPending, let nk, let key = keys[f.id] {
+        if let f = forgetting, t.id == f, authPending, let nk, let key = keys[f] {
+            // Forget this keyboard (§3): unpair instead of auth, with the slot being tried.
             authPending = false
             guard features.contains("unpair") else {
-                drop(f.id, note: "the keyboard can't unpair one key; it keeps the slot until Erase all pairings", now: now)
+                end(f, .impossible, note: "the keyboard can't unpair one key; it keeps the slot until Erase all pairings", now: now)
                 return nil
             }
             outstanding = ("unpair-one", now)
             lastSentAt = now
-            return t.unpairReport(slot: key.slot, tag: TideCrypto.unpairTag(key: key.key, nk: nk, nh: nh))
+            return t.unpairReport(slot: slot, tag: TideCrypto.unpairTag(key: key.key, nk: nk, nh: nh))
         }
         if t.isPaired, authPending, let nk, let key = keys[t.id] {
             authPending = false
@@ -416,6 +477,7 @@ final class TideLink {
                 notes.append("\(t.id): hello answered \(status)")
                 endSession()
                 phase = .error
+                lastStatus = status
                 retryAt = now + Double(t.retryMs) / 1000
             }
         case .auth(let status, let leaseMs):
@@ -460,6 +522,7 @@ final class TideLink {
             default:
                 endSession()
                 phase = .error
+                lastStatus = status
                 retryAt = now + Double(t.retryMs) / 1000
             }
         case .state(let status, let enc):
@@ -537,16 +600,53 @@ final class TideLink {
                     keys[c.id] = nil
                     stored.append((c.id, nil))
                 }
+                // Every slot is free: a pending forget is done too (§3).
+                if let f = forgetting {
+                    forgetting = nil
+                    forgot = (f, .freed)
+                }
                 finish(p.id, .erased, now: now)
             case "presence-needed": break
             case "blocked": finish(p.id, .blocked, now: now)
             default: finish(p.id, .failed(status), now: now)
             }
         case .unpair(let status):
+            // Forget this keyboard (§3): the key goes only once the slot is free, or no slot holds it.
             guard let f = forgetting, answered("unpair-one", now: now) else { return }
             outstanding = nil
-            drop(f.id, note: status == "ok" ? "slot \(slot) freed on the keyboard"
-                 : "unpair answered \(status); the keyboard keeps the slot until Erase all pairings", now: now)
+            lastHeard = now
+            switch status {
+            case "ok":
+                end(f, .freed, note: "slot \(slot) freed on the keyboard", now: now)
+            case "auth-failed" where foreignHello:
+                lost("someone else's hello replaced the challenge; starting again", now: now)
+                lastSentAt = -.infinity
+            case "auth-failed":
+                triedSlots.insert(slot)
+                let start = keys[f]?.slot ?? 0
+                if let s = (0..<t.slots).map({ (start + $0) % t.slots }).first(where: { !triedSlots.contains($0) }) {
+                    slot = s
+                    lost("the key isn't in that slot; trying slot \(s)", now: now)
+                    lastSentAt = -.infinity
+                } else {
+                    end(f, .notHeld, note: "no slot on the keyboard holds bada's key; nothing to free", now: now)
+                }
+            case "no-session":
+                lost("the challenge was gone; starting again", now: now)
+                lastSentAt = -.infinity
+            case "blocked":
+                notes.append("\(t.id): unpair answered blocked; trying again later")
+                endSession()
+                phase = .blocked
+                retryAt = now + Double(t.retryMs) / 1000
+            default:
+                // The keyboard couldn't do it now: the forget waits, and tries again a minute later.
+                notes.append("\(t.id): unpair answered \(status); trying again in a minute")
+                endSession()
+                phase = .error
+                lastStatus = status
+                retryAt = now + 60
+            }
         case .other:
             break
         }
