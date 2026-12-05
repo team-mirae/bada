@@ -1,10 +1,13 @@
 #include "shared_session.h"
 
+#include <aclapi.h>
 #include <objbase.h>
+#include <sddl.h>
 #include <shlobj.h>
 
 #include <cwctype>
 #include <filesystem>
+#include <vector>
 
 #include "dll.h"
 #include "log.h"
@@ -23,20 +26,102 @@ constexpr const wchar_t* kOff[] = {
     L"unicrslocalserver.exe", L"unicrsnoticenter.exe", L"ccdaemon.exe", L"magicline4nx.exe", L"skcertservice.exe",
 };
 
+#ifndef KF_FLAG_NO_PACKAGE_REDIRECTION
+#define KF_FLAG_NO_PACKAGE_REDIRECTION 0x00010000
+#endif
+
 // The settings folder (the standard, §10.1): %APPDATA%\bada. %BADA_CONFIG_DIR% names another, for
-// tests. In a sandboxed program (a Store app) Windows gives that program a folder of its own, where
-// there are no settings: the input method is a new install there.
+// tests. A packaged program would be given a folder of its own: asked for without that
+// redirection, it is the user's.
 std::filesystem::path SettingsDir() {
     wchar_t buffer[MAX_PATH];
     const DWORD n = GetEnvironmentVariableW(L"BADA_CONFIG_DIR", buffer, MAX_PATH);
     if (n && n < MAX_PATH) return std::filesystem::path(std::wstring(buffer, n));
     PWSTR roaming = nullptr;
     std::filesystem::path dir;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_DONT_VERIFY, nullptr, &roaming)) && roaming) {
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_DONT_VERIFY | KF_FLAG_NO_PACKAGE_REDIRECTION,
+                                       nullptr, &roaming)) &&
+        roaming) {
         dir = std::filesystem::path(roaming) / L"bada";
     }
     CoTaskMemFree(roaming);
     return dir;
+}
+
+bool InAppContainer() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    DWORD container = 0;
+    DWORD size = 0;
+    const bool in = GetTokenInformation(token, TokenIsAppContainer, &container, sizeof(container), &size) && container;
+    CloseHandle(token);
+    return in;
+}
+
+constexpr DWORD kSandboxRead = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+constexpr BYTE kInherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+
+// Sandboxed programs read the folder too (the standard, §10.1): Windows keeps an app container out
+// of %APPDATA%, so a program that isn't one gives ALL APPLICATION PACKAGES read access to the
+// folder, inherited by what is in it and what is written there later. Making the folder first lets
+// a sandbox read what a new install writes. Done once per process; nothing changes if it is there.
+void LetSandboxesRead(const std::filesystem::path& dir) {
+    if (dir.empty() || InAppContainer()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    PSID packages = nullptr;
+    if (!ConvertStringSidToSidW(L"S-1-15-2-1", &packages)) return;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (GetNamedSecurityInfoW(dir.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr,
+                              &descriptor) == ERROR_SUCCESS) {
+        bool granted = false;
+        ACL_SIZE_INFORMATION info = {};
+        if (dacl && GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation)) {
+            for (DWORD i = 0; i < info.AceCount && !granted; ++i) {
+                void* ace = nullptr;
+                if (!GetAce(dacl, i, &ace)) continue;
+                const auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+                granted = allowed->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+                          (allowed->Header.AceFlags & kInherit) == kInherit &&
+                          (allowed->Mask & kSandboxRead) == kSandboxRead &&
+                          EqualSid(const_cast<DWORD*>(&allowed->SidStart), packages);
+            }
+        }
+        if (!granted) {
+            EXPLICIT_ACCESSW access = {};
+            access.grfAccessPermissions = kSandboxRead;
+            access.grfAccessMode = GRANT_ACCESS;
+            access.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+            access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            access.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+            access.Trustee.ptstrName = static_cast<LPWSTR>(packages);
+            // Only the folder's own entries go back: Windows adds the inherited ones itself, and
+            // passed along they would be written again as the folder's own.
+            std::vector<BYTE> own_buffer(dacl ? info.AclBytesInUse : sizeof(ACL));
+            auto* own = reinterpret_cast<PACL>(own_buffer.data());
+            InitializeAcl(own, static_cast<DWORD>(own_buffer.size()), ACL_REVISION);
+            for (DWORD i = 0; dacl && i < info.AceCount; ++i) {
+                void* ace = nullptr;
+                if (!GetAce(dacl, i, &ace)) continue;
+                const auto* header = static_cast<ACE_HEADER*>(ace);
+                if (!(header->AceFlags & INHERITED_ACE)) AddAce(own, ACL_REVISION, MAXDWORD, ace, header->AceSize);
+            }
+            PACL updated = nullptr;
+            if (SetEntriesInAclW(1, &access, own, &updated) == ERROR_SUCCESS) {
+                const DWORD result = SetNamedSecurityInfoW(const_cast<wchar_t*>(dir.c_str()), SE_FILE_OBJECT,
+                                                           DACL_SECURITY_INFORMATION, nullptr, nullptr, updated, nullptr);
+                if (result == ERROR_SUCCESS) {
+                    log::Write(L"settings folder: sandboxed programs may read it");
+                } else {
+                    log::Write(L"settings folder: sandboxed programs can't be let in (%lu)", result);
+                }
+                LocalFree(updated);
+            }
+        }
+        LocalFree(descriptor);
+    }
+    LocalFree(packages);
 }
 
 // The engine's data (the standard, §11): the folder `data` beside the DLL's own folder, which is
@@ -97,6 +182,7 @@ Process& GetProcess() {
     for (const wchar_t* name : kOff) process->off |= ExeName() == name;
     Session::Options options;
     options.config_dir = SettingsDir();
+    LetSandboxesRead(options.config_dir);
     options.data_dir = DataDir();
     options.version = BADA_VERSION;
     options.detected = DetectKeyboard();
