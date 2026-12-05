@@ -1225,6 +1225,10 @@ Every platform has the same folder (`~/Library/Application Support/bada`, `%APPD
 - **The running input method watches the folder and reloads.** The settings page and the command
   line write files (a temporary file, then a rename) and never talk to it directly. So an input
   method that isn't running can still be set up, and nothing needs a socket.
+- **A sandboxed program reads the same folder.** Where the system keeps sandboxed programs (a
+  Store app, Windows' search box) out of the user's files, the harness lets them read the folder,
+  never write it, so bada types the same there. A harness in a sandbox writes nothing: what is
+  chosen there isn't learned.
 - A file that can't be used changes nothing (§8.2): the harness keeps what it had, and publishes
   the problems (§6.7). `settings.json` is one unit: an error in any of its three parts, and none of
   it is taken. The harness checks `keys` itself, with the engine's codes (`bad-value`, `unknown-field`,

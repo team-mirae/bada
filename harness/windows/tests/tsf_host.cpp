@@ -17,6 +17,8 @@
 // screen, nothing is typed into their apps. The settings folder is a new one in the temporary
 // folder (%BADA_CONFIG_DIR%): the user's own %APPDATA%\bada is never read or written.
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <msctf.h>
 #include <wrl/client.h>
 
@@ -537,6 +539,52 @@ const char* kSettings = R"({
   "harness": {"com.teammirae.bada.windows": {"keyboard": "jis-pc"}}
 })";
 
+// Whether ALL APPLICATION PACKAGES may read `path` (the standard, §10.1), with `inherited` saying
+// whether that access came from the folder above.
+bool SandboxesMayRead(const fs::path& path, bool inherited) {
+    PSID packages = nullptr;
+    if (!ConvertStringSidToSidW(L"S-1-15-2-1", &packages)) return false;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    bool found = false;
+    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr,
+                              &descriptor) == ERROR_SUCCESS && dacl) {
+        ACL_SIZE_INFORMATION info = {};
+        GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation);
+        for (DWORD i = 0; i < info.AceCount && !found; ++i) {
+            void* ace = nullptr;
+            if (!GetAce(dacl, i, &ace)) continue;
+            const auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+            const DWORD read = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+            found = allowed->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && (allowed->Mask & read) == read &&
+                    ((allowed->Header.AceFlags & INHERITED_ACE) != 0) == inherited &&
+                    EqualSid(const_cast<DWORD*>(&allowed->SidStart), packages);
+        }
+    }
+    LocalFree(descriptor);
+    LocalFree(packages);
+    return found;
+}
+
+// How many of `path`'s access entries are its own, not inherited.
+int OwnEntries(const fs::path& path) {
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    int own = -1;
+    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr,
+                              &descriptor) == ERROR_SUCCESS && dacl) {
+        own = 0;
+        ACL_SIZE_INFORMATION info = {};
+        GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation);
+        for (DWORD i = 0; i < info.AceCount; ++i) {
+            void* ace = nullptr;
+            if (GetAce(dacl, i, &ace) && !(static_cast<ACE_HEADER*>(ace)->AceFlags & INHERITED_ACE)) ++own;
+        }
+    }
+    LocalFree(descriptor);
+    return own;
+}
+
 std::string ModeOf(const json::Value& state) { return state.GetString("mode") + "/" + state.GetString("profile"); }
 
 // The second process of the test of the mode across processes. It starts while the first is in
@@ -556,6 +604,13 @@ void Run(Host& host, const fs::path& dir, const std::wstring& self, const std::w
 
     // --- A new install: no settings file (the standard, §8.3).
     Check(!host.Press("KeyA") && host.Text() == "a", "new install: a key goes to the app, and Windows types it");
+    Check(SandboxesMayRead(dir, false), "the settings folder: sandboxed programs may read it");
+    Check(OwnEntries(dir) == 1, "…with one entry of the folder's own: the inherited ones aren't copied");
+    {
+        std::ofstream(dir / "sandbox-check.txt") << "x";
+        Check(SandboxesMayRead(dir / "sandbox-check.txt", true), "…and a file written there later, by inheritance");
+        fs::remove(dir / "sandbox-check.txt");
+    }
     json::Value state = host.State();
     Check(state.GetString("format") == "bada-compatible-state/2" && state.GetString("mode") == "muhenkan" &&
               state.Get("harness") && state.Get("harness")->GetString("id") == "com.teammirae.bada.windows" &&

@@ -167,6 +167,13 @@ profile may have several. A fuller file, with the key table and this harness's o
 gains focus, and a few times a second while keys are pressed (so a file written while typing is
 taken up). The harness writes one file here, `learned.json`, and reads nothing from the registry.
 
+**Sandboxed programs read it too** (§10.1). Windows keeps a sandboxed program (an app container:
+a Store app, the search box, the new Notepad) out of `%APPDATA%`. So the text service, in any
+program that isn't sandboxed, makes the folder if there is none and gives `ALL APPLICATION
+PACKAGES` read access to it, inherited by everything in it. A sandboxed one reads the same files
+(asking for the folder without package redirection) and writes none: `learned.json` isn't written
+there. Any Store app of the user can read the settings, the dictionary and `learned.json`.
+
 | File | Goes |
 |---|---|
 | `settings.json`, `engine` | To the engine, with a `settings` event (§8) |
