@@ -307,6 +307,32 @@ export function learnedWeight(counts) {
   return Math.min(1.1, Math.max(0.9, Math.exp(0.035 * (logit(up) - logit(down)))));
 }
 
+/** The highest weight a user sets (§8.4); the lowest is 0. */
+export const MAX_WEIGHT = 10;
+
+/**
+ * A weight as the user typed or stepped it: a number from 0 to 10, rounded to a thousandth, and a
+ * comma read as a decimal point. Out of the range: the nearest end. Nothing, or not a number: null,
+ * and nothing is written.
+ */
+export function readWeight(text) {
+  if (typeof text !== "string" && typeof text !== "number") return null;
+  const s = String(text).trim().replace(",", ".");
+  if (!s) return null;
+  const n = Number(s);
+  if (!Number.isFinite(n)) return null;
+  return Math.round(Math.min(MAX_WEIGHT, Math.max(0, n)) * 1000) / 1000;
+}
+
+/** Sets a layout's weight in a profile: 1, the weight with none, leaves it out. */
+export function setWeight(profile, id, weight) {
+  const weights = profile.weights && typeof profile.weights === "object" && !Array.isArray(profile.weights) ? profile.weights : {};
+  if (weight === 1) delete weights[id];
+  else weights[id] = weight;
+  if (Object.keys(weights).length) profile.weights = weights;
+  else delete profile.weights;
+}
+
 /** What was learned in one profile: `{choices, weights: {layout: weight}}`. Nothing: 0 and `{}`. */
 export function learnedIn(learned, profile) {
   const p = learned?.profiles?.[profile];

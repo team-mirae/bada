@@ -858,6 +858,13 @@ A key that types the same text in every layout compared, in whatever width, says
 was meant: a digit beside Korean and English, or `3` beside `３`. The models don't see such a key
 unless no other key is staged, so in `2022년` and `３月` the keys after the number decide.
 
+A Shift held a key too long is still the layout it was meant for. Typing Korean fast, the Shift for
+ㅆ or ㅒ often stays down over the next key or two, where it types the same jamo (2-set's ⇧M is ㅡ,
+as M is): `TMsms` is 쓰는, `TIfk` 쌰라, `TLT` 씼. bada's Korean models are trained on such keys too,
+at a smaller share than the same keys without that Shift. A capital is still evidence for English:
+`Claude`, `The`, `TV` and `PR` are English. Short capitals that are also such keys may read as
+Korean (`TY` as 쑈).
+
 So the two warnings of §7.6. **The settings page shows the warning before it saves a change to a
 layout's JSON**, where the JSON is edited, saying which of the two applies and what it costs; a
 changed stock layout carries a "modified" mark in every list from then on. The command line refuses

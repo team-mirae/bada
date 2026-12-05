@@ -8,7 +8,12 @@ export function httpHost(base = location.origin, token = new URLSearchParams(loc
       headers: { "X-Bada-Token": token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    if (!response.ok) throw new Error(`${path} answered ${response.status}`);
+    // An answer that refuses the call: the host is there, and says why. The page tells this from
+    // no answer at all, when the host is gone.
+    if (!response.ok) {
+      const said = await response.json().catch(() => null);
+      throw Object.assign(new Error(`${path} answered ${response.status}${said?.error ? `: ${said.error}` : ""}`), { status: response.status });
+    }
     return response.json();
   }
   const get = path => call("GET", path);

@@ -12,6 +12,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
     private var window: NSWindow?
     private var web: WKWebView?
     private var host: Process?
+    /// The page's address from the running host.
+    private var address: URL?
+    /// When the host or the page was last started again on its own: not more than once in a while.
+    private var restarts: [Date] = []
     /// The app is only this window (`Bada --settings`): closing it ends the app.
     var quitsWhenClosed = false
 
@@ -72,7 +76,22 @@ final class SettingsWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
                     self?.say("The settings host didn't start.")
                     return
                 }
+                self?.address = url
                 self?.web?.load(URLRequest(url: url))
+            }
+        }
+        // The host stopped while the window is open (it was never meant to: it stops on the page's
+        // goodbye, or when the page has been silent): a new one, and the page from it.
+        host.terminationHandler = { [weak self] ended in
+            DispatchQueue.main.async {
+                guard let self, self.host === ended, self.window?.isVisible == true else { return }
+                self.host = nil
+                self.address = nil
+                DiagnosticLog.note("the settings host stopped (\(ended.terminationStatus)) with the window open")
+                guard self.mayRestart() else {
+                    return self.say("The settings host stopped. Close this window and open Settings again.")
+                }
+                self.start()
             }
         }
         do {
@@ -83,14 +102,38 @@ final class SettingsWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
         }
     }
 
+    /// At most three times a minute: a host or a page that stops at once again is shown as stopped.
+    private func mayRestart() -> Bool {
+        let now = Date()
+        restarts = restarts.filter { now.timeIntervalSince($0) < 60 } + [now]
+        return restarts.count <= 3
+    }
+
+    /// The page's process ended (it crashed, or macOS took it back): the page again, from the same host.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        DiagnosticLog.note("the settings page's process ended")
+        guard window?.isVisible == true else { return }
+        guard mayRestart() else {
+            return say("The settings page stopped. Close this window and open Settings again.")
+        }
+        if host?.isRunning == true, let address {
+            webView.load(URLRequest(url: address))
+        } else {
+            stop()
+            start()
+        }
+    }
+
     private func say(_ text: String) {
         let safe = text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
         web?.loadHTMLString("<body style=\"font: 14px -apple-system; margin: 40px; color: #5d6b78\">\(safe)</body>", baseURL: nil)
     }
 
     private func stop() {
-        host?.terminate()
+        let ended = host
         host = nil
+        address = nil
+        ended?.terminate()
     }
 
     func windowWillClose(_ notification: Notification) {

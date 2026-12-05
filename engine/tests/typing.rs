@@ -1230,3 +1230,48 @@ fn half_width_takes_kana_that_shows_or_is_selected() {
         assert_eq!(field.ok(json!({"type": "text", "selection": "ｶﾞｯｺｳ"})).commit, "ガッコウ");
     }
 }
+
+#[test]
+fn a_shift_held_too_long_is_still_korean() {
+    let (models, ko, en) = (file("key-models.bin"), file("ko-words.tsv"), file("en-words.txt"));
+    let settings = json!({"henkan": {"profiles": [
+        {"id": "ko-en", "name": "x", "layouts": ["ko-2-set", "en-qwerty"]},
+        {"id": "en-ko", "name": "x", "layouts": ["en-qwerty", "ko-2-set"]}]}});
+    let session = Session::with_data(settings, &[("key-models", &models), ("ko-words", &ko), ("en-words", &en)]);
+    let top = |profile: &str, keys: &str| {
+        let field = session.field(Some(profile));
+        field.typed(keys).preedit.text
+    };
+    // Shift needed for ㅆ ㄲ ㄸ ㅃ ㅉ ㅒ ㅖ, still down over the next key or two, where 2-set's Shift
+    // types the same jamo: the keys are still Korean.
+    let korean = [
+        ("TMsms", "쓰는"),
+        ("TIfk", "쌰라"),
+        ("TLT", "씼"),
+        ("TMSms", "쓰는"),
+        ("TJTDj", "썼어"),
+        ("dlTSms", "있는"),
+        ("goTDj", "했어"),
+        ("QKffl", "빨리"),
+        ("WKek", "짜다"),
+        ("RHr", "꼭"),
+        ("EH", "또"),
+        ("dPQMek", "예쁘다"),
+        ("TJTek", "썼다"),
+    ];
+    // Capitals are still evidence for English, also on the keys whose Shift means something in 2-set.
+    let english = [
+        "Claude", "The", "This", "There", "Tokyo", "Twitter", "Today", "TV", "Rust", "Robert", "Read", "Every",
+        "English", "Excel", "Question", "Queen", "What", "Windows", "We", "Our", "Office", "OK", "Open", "Paul",
+        "Python", "PR", "PDF", "I", "USA", "Apple", "Seoul", "Korea", "TODO", "TIME", "TOEFL", "TMI", "RFID", "QA",
+        "QR", "WHO", "OTP", "PPT", "ETA", "REST", "TOP",
+    ];
+    for profile in ["ko-en", "en-ko"] {
+        for (keys, want) in korean {
+            assert_eq!(top(profile, keys), want, "{profile}: {keys}");
+        }
+        for word in english {
+            assert_eq!(top(profile, word), word, "{profile}: {word}");
+        }
+    }
+}

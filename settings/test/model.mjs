@@ -164,5 +164,45 @@ test("what was learned is read, and makes the engine's weights", () => {
   assert.equal(M.learnedWeight({ top: 1e6, passed: 1e6 }), 0.9);
 });
 
+test("a weight field's value: stepped to either end, typed past it, emptied", () => {
+  // What a number field's value is after the arrow keys or its buttons step it, at both ends.
+  assert.equal(M.readWeight("0"), 0);
+  assert.equal(M.readWeight("0.1"), 0.1);
+  assert.equal(M.readWeight("9.9"), 9.9);
+  assert.equal(M.readWeight("10"), 10);
+  assert.equal(M.readWeight(10), 10, "a number from the file as well as the field's text");
+  // Typed past an end: the end.
+  assert.equal(M.readWeight("10.1"), 10);
+  assert.equal(M.readWeight("1e300"), 10);
+  assert.equal(M.readWeight("-0.1"), 0);
+  assert.equal(M.readWeight("-1e300"), 0);
+  // A comma, spaces, and what adding tenths leaves behind.
+  assert.equal(M.readWeight(" 1,5 "), 1.5);
+  assert.equal(M.readWeight(String(0.1 + 0.2)), 0.3);
+  assert.equal(M.readWeight(String(1.1 + 0.1)), 1.2);
+  // Nothing, or not a number (an emptied field, a field left mid-word): null, so nothing is written.
+  for (const bad of ["", "   ", "-", "abc", "1..2", "NaN", "Infinity", "-Infinity", "1e400", null, undefined, {}, [1, 2]]) {
+    assert.equal(M.readWeight(bad), null, JSON.stringify(bad));
+  }
+});
+
+test("setting a weight: 1 leaves it out, and the last one out takes weights with it", () => {
+  const p = { id: "main", layouts: ["ko-2-set", "ja-romaji"] };
+  M.setWeight(p, "ko-2-set", 10);
+  assert.deepEqual(p.weights, { "ko-2-set": 10 });
+  M.setWeight(p, "ja-romaji", 0);
+  assert.deepEqual(p.weights, { "ko-2-set": 10, "ja-romaji": 0 }, "0 is a weight, not nothing");
+  M.setWeight(p, "ko-2-set", 1);
+  assert.deepEqual(p.weights, { "ja-romaji": 0 });
+  M.setWeight(p, "ja-romaji", 1);
+  assert.equal("weights" in p, false);
+  // A file whose weights aren't an object: replaced, not thrown on.
+  for (const odd of [null, 3, "x", [1]]) {
+    const q = { id: "q", layouts: ["ko-2-set"], weights: odd };
+    M.setWeight(q, "ko-2-set", 2);
+    assert.deepEqual(q.weights, { "ko-2-set": 2 }, JSON.stringify(odd));
+  }
+});
+
 console.log(failed ? `FAIL model: ${passed} passed, ${failed} failed` : `ok   model: ${passed} passed, 0 failed`);
 process.exit(failed ? 1 : 0);
