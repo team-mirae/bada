@@ -140,6 +140,9 @@ final class BadaInputController: IMKInputController, TextTarget {
         }
         publish(client)
         DispatchQueue.main.async { LanguageKeyTap.check() }
+        for delay in [0.5, 2.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { SecureInput.check() }
+        }
     }
 
     override func setValue(_ value: Any!, forTag tag: Int, client sender: Any!) {
@@ -314,6 +317,16 @@ final class BadaInputController: IMKInputController, TextTarget {
 
     override func menu() -> NSMenu! {
         let menu = NSMenu()
+        // Another app holds secure input: no key reaches bada (SecureInput). Said first.
+        if let holder = SecureInput.heldElsewhere() {
+            let item = NSMenuItem(title: SecureInput.message(holder), action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+            let show = NSMenuItem(title: "Go to \(SecureInput.name(holder))", action: #selector(showSecureInputHolder(_:)), keyEquivalent: "")
+            show.representedObject = holder
+            menu.addItem(show)
+            menu.addItem(.separator())
+        }
         // The henkan profiles, by name (§8.1): the one in use is checked.
         for profile in Bada.profiles {
             let item = NSMenuItem(title: profile.name, action: #selector(pickProfile(_:)), keyEquivalent: "")
@@ -394,6 +407,11 @@ final class BadaInputController: IMKInputController, TextTarget {
     @objc func pairTide(_ sender: Any?) {
         guard let id = item(sender)?.representedObject as? String, let t = Tide.pairable.first(where: { $0.id == id }) else { return }
         TidePairingWindow.shared.show(t)
+    }
+
+    @objc func showSecureInputHolder(_ sender: Any?) {
+        guard let app = item(sender)?.representedObject as? NSRunningApplication else { return }
+        SecureInput.show(app)
     }
 
     @objc func forgetTide(_ sender: Any?) {
