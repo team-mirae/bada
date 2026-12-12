@@ -67,6 +67,7 @@ Bada.start()
 Modes.start()
 DiagnosticLog.note("launched from \(Bundle.main.bundlePath)")
 LanguageKeyTap.check()
+SecureInput.watch()
 let server = IMKServer(name: connectionName, bundleIdentifier: Bundle.main.bundleIdentifier)
 _ = server
 NSApplication.shared.run()

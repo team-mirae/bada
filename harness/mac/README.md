@@ -133,6 +133,18 @@ Caps Lock needs both; without them it is macOS's own. macOS's "Use Caps Lock to 
 ABC" must be off. What bada can detect now is in the state: `harness.keys.available`, `.chords`,
 `.missing`.
 
+### Secure input
+
+An app turns secure input on for a password field, and it holds for every app until that app turns
+it off. Some apps leave it on: Chrome, with its address bar or a password field focused when it lost
+focus. While another app holds it, macOS hands bada no key: it types each key with the mode's
+keyboard, so Korean comes out as loose jamo (ㅎㅏㄴ) and kana with no conversion, or it selects a plain
+keyboard; the key tap and the HID reader see nothing. bada can't turn it off. When an app comes to
+the front while another holds secure input, bada shows a notice at the top of the screen naming that
+app; a click on it brings the app to the front, where a click into a text field, or quitting it,
+ends secure input. The input menu says the same in its first item, with **Go to** that app. The
+notice comes once for each pair of apps, and only while bada is among the input sources.
+
 ## Files
 
 Everything is in `~/Library/Application Support/bada` (the standard, §10.1). bada watches the
@@ -182,7 +194,7 @@ This harness's own settings:
 | | |
 |---|---|
 | `Sources/Core` | No AppKit, and tested: `KeyTable.swift` (the key table and pairs), `Engine.swift` (the C ABI), `Reply.swift`, `ReplyApplier.swift` (§6.3, `types`), `Settings.swift` (the folder, the onboarding's file), `PublishedState.swift`, `FolderWatcher.swift` |
-| `Sources/App` | The input method: `InputController.swift` (InputMethodKit), `KeyRouter.swift` (keys from the tap, the HID reader and the input method, in order), `LanguageKeyTap.swift`, `HIDKeys.swift`, `CapsLock.swift`, `Modes.swift` (the mode, the profile, macOS's input source), `Keyboards.swift`, `SuggestionWindow.swift` (the menu), `OnboardingWindow.swift`, `StatePublisher.swift` |
+| `Sources/App` | The input method: `InputController.swift` (InputMethodKit), `KeyRouter.swift` (keys from the tap, the HID reader and the input method, in order), `LanguageKeyTap.swift`, `HIDKeys.swift`, `CapsLock.swift`, `Modes.swift` (the mode, the profile, macOS's input source), `Keyboards.swift`, `SuggestionWindow.swift` (the menu), `SecureInput.swift` (secure input held by another app), `OnboardingWindow.swift`, `StatePublisher.swift` |
 | `tools` | `make-keylayout.swift` (the Keyboard Viewer's layouts, asked of the engine), `register.swift`, `login-agent.plist`, `make-icons.swift` |
 
 The engine's data is in the app: `Contents/Resources/data` holds one file per buffer, named as the
