@@ -70,7 +70,13 @@ Folder".
 **Settings…** opens the settings window: the shared [settings page](../../settings/README.md) in a
 web view. Its host is the command line inside the bundle (`Contents/Helpers/bada`, started as
 `bada settings --no-open --embedded` while the window is open), which serves the page on
-`127.0.0.1` and reads and writes the settings folder. `build/Bada.app/Contents/MacOS/Bada
+`127.0.0.1` and reads and writes the settings folder.
+
+The window is a process of its own: the input method starts `Bada --settings --input-method <its
+pid>`, and that process ends when the window closes or the input method does. In the input method's
+own process bada would be its own client: a key typed into the window would wait three seconds for
+each answer from the text field, and type nothing. What the page asks of the input method (a
+permission) goes to it as a distributed notification. `build/Bada.app/Contents/MacOS/Bada
 --settings` opens the window from a build, with no input method started; `BADA_HOME` names the
 folder it changes.
 
@@ -191,8 +197,6 @@ maps each and passes it; `make check` lists the ones that were passed.
 
 ## Not done
 
-- The settings window has not been used from an installed copy yet: only from a build, with
-  `--settings`.
 - Right-to-left drawing: the harness doesn't have the `rtl` feature.
 - `history/`: the onboarding window writes `settings.json` without keeping the one before. The
   settings window keeps it.

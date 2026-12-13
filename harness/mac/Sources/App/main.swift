@@ -54,12 +54,13 @@ if CommandLine.arguments.contains("--tide-probe") {
 }
 
 if CommandLine.arguments.contains("--settings") {
-    // The settings window alone, with no input method started: a way to see it from a build.
-    // `BADA_HOME` names the folder it changes, as for `--check`. It leaves when the window closes.
-    SettingsWindow.shared.quitsWhenClosed = true
-    SettingsWindow.shared.show()
-    NSApplication.shared.run()
-    exit(0)
+    // The settings window, in a process of its own: the input method starts it so for "Settings…"
+    // (SettingsProgram), with its own pid after `--input-method`. Without one it is a way to see the
+    // window from a build. `BADA_HOME` names the folder it changes, as for `--check`. It leaves when
+    // the window closes.
+    let arguments = CommandLine.arguments
+    let inputMethod = arguments.firstIndex(of: "--input-method").flatMap { arguments.indices.contains($0 + 1) ? pid_t(arguments[$0 + 1]) : nil }
+    SettingsWindow.shared.run(inputMethod: inputMethod)
 }
 
 let connectionName = Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String ?? "com.teammirae.inputmethod.Bada_Connection"
@@ -69,4 +70,5 @@ DiagnosticLog.note("launched from \(Bundle.main.bundlePath)")
 LanguageKeyTap.check()
 let server = IMKServer(name: connectionName, bundleIdentifier: Bundle.main.bundleIdentifier)
 _ = server
+SettingsProgram.listen()
 NSApplication.shared.run()

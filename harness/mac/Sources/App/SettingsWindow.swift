@@ -1,7 +1,55 @@
 import Cocoa
 import WebKit
 
+/// The settings window's program, as the input method sees it.
+///
+/// The window is never in the input method's own process. Typed into there, bada would be its own
+/// client: each call from a key's handler to the text field (marked text, inserted text) waits for
+/// an answer that only the same thread could give, three seconds each, and nothing is typed. So
+/// **Settings…** starts this program again as `Bada --settings --input-method <pid>`: a client like
+/// any other app, which leaves when the input method does.
+enum SettingsProgram {
+    /// To the window's process: come to the front.
+    static let show = Notification.Name(Bada.bundleID + ".settings.show")
+    /// To the input method: the page asks for a permission (the notification's object names it).
+    static let ask = Notification.Name(Bada.bundleID + ".settings.ask")
+
+    private static var program: Process?
+
+    /// The input menu's "Settings…": the window, started or brought to the front.
+    static func open() {
+        if program?.isRunning == true {
+            DistributedNotificationCenter.default().postNotificationName(show, object: nil, userInfo: nil, deliverImmediately: true)
+            return
+        }
+        guard let executable = Bundle.main.executableURL else { return }
+        let started = Process()
+        started.executableURL = executable
+        started.arguments = ["--settings", "--input-method", String(ProcessInfo.processInfo.processIdentifier)]
+        started.standardOutput = FileHandle.nullDevice
+        started.standardError = FileHandle.nullDevice
+        do {
+            try started.run()
+            program = started
+        } catch {
+            DiagnosticLog.note("the settings window didn't start: \(error.localizedDescription)")
+        }
+    }
+
+    /// In the input method: what the page asks of it (the tab of the Mac's own settings).
+    static func listen() {
+        DistributedNotificationCenter.default().addObserver(forName: ask, object: nil, queue: .main) { note in
+            switch note.object as? String {
+            case "accessibility": LanguageKeyTap.start(ask: true)
+            case "input-monitoring": HIDKeys.start(ask: true)
+            default: break
+            }
+        }
+    }
+}
+
 /// The settings window (the standard, §10.1): the shared settings page (settings/), in a web view.
+/// It is a process of its own (SettingsProgram), and the process ends when the window closes.
 ///
 /// The page reads and writes nothing itself: a host does. Here the host is the command line inside
 /// the bundle (Contents/Helpers), `bada settings --no-open --embedded`, which serves the page on 127.0.0.1 and reads
@@ -16,14 +64,34 @@ final class SettingsWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
     private var address: URL?
     /// When the host or the page was last started again on its own: not more than once in a while.
     private var restarts: [Date] = []
-    /// The app is only this window (`Bada --settings`): closing it ends the app.
-    var quitsWhenClosed = false
+    private var watch: DispatchSourceProcess?
 
-    func show() {
+    /// Runs the window as this process's whole job (`Bada --settings`), until it closes.
+    /// `inputMethod`: the input method's process, which started this one; nil from a terminal.
+    func run(inputMethod: pid_t?) -> Never {
+        _ = NSApplication.shared
+        if let inputMethod {
+            // The window is the input method's: it leaves with it, so a new one never finds an old window.
+            let watch = DispatchSource.makeProcessSource(identifier: inputMethod, eventMask: .exit, queue: .main)
+            watch.setEventHandler { [weak self] in
+                self?.stop()
+                exit(0)
+            }
+            watch.resume()
+            self.watch = watch
+            if kill(inputMethod, 0) != 0 { exit(0) }
+            DistributedNotificationCenter.default().addObserver(forName: SettingsProgram.show, object: nil, queue: .main) { [weak self] _ in self?.show() }
+        }
+        show()
+        NSApp.run()
+        exit(0)
+    }
+
+    private func show() {
         if window == nil { build() }
         if host?.isRunning != true { start() }
-        // bada is background-only: while the window is open it is an accessory app, so the window
-        // can be key (OnboardingWindow has the same).
+        // bada is background-only: with a window open the process is an accessory app, so the
+        // window can be key (OnboardingWindow has the same).
         NSApp.setActivationPolicy(.accessory)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -136,25 +204,23 @@ final class SettingsWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WK
         ended?.terminate()
     }
 
+    /// The process is only this window: closing it ends both, and the host.
     func windowWillClose(_ notification: Notification) {
         stop()
-        // The page is loaded again from a new host the next time: its address dies with this one.
-        web?.loadHTMLString("", baseURL: nil)
-        if quitsWhenClosed { exit(0) }
-        DispatchQueue.main.async { NSApp.setActivationPolicy(.prohibited) }
+        exit(0)
     }
 
     // MARK: What the page asks of the app
 
-    /// The page's own address stays in the view. `bada-app:` is the page asking the app for what
-    /// only the app can do; any other link opens in the browser.
+    /// The page's own address stays in the view. `bada-app:` is the page asking for what only the
+    /// input method can do, which is told (SettingsProgram.listen); any other link opens in the browser.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { return decisionHandler(.cancel) }
         if url.scheme == "bada-app" {
-            switch url.absoluteString {
-            case "bada-app:ask/accessibility": LanguageKeyTap.start(ask: true)
-            case "bada-app:ask/input-monitoring": HIDKeys.start(ask: true)
-            default: break
+            let asked = url.absoluteString
+            if asked.hasPrefix("bada-app:ask/") {
+                DistributedNotificationCenter.default().postNotificationName(SettingsProgram.ask, object: String(asked.dropFirst("bada-app:ask/".count)),
+                                                                             userInfo: nil, deliverImmediately: true)
             }
             return decisionHandler(.cancel)
         }
