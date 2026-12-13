@@ -396,7 +396,7 @@ final class BadaInputController: IMKInputController, TextTarget {
     }
 
     @objc func openSettings(_ sender: Any?) {
-        SettingsWindow.shared.show()
+        SettingsProgram.open()
     }
 
     @objc func openSettingsFolder(_ sender: Any?) {

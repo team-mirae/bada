@@ -5,7 +5,13 @@ import Foundation
 /// Nothing typed is ever written.
 enum DiagnosticLog {
     /// Whether the log is on: checked before building a line that costs something.
-    static var isOn: Bool { Bada.store?.harness.log ?? false }
+    static var isOn: Bool { Bada.store?.harness.log ?? fromFile }
+    /// In a process that has no session (the settings window's): what the file says, read once.
+    private static let fromFile: Bool = {
+        guard let data = try? Data(contentsOf: Bada.folder.appendingPathComponent("settings.json")),
+              let harness = (JSON.object(data)?["harness"] as? [String: Any])?[Bada.harnessID] as? [String: Any] else { return false }
+        return harness["log"] as? Bool ?? false
+    }()
 
     static func note(_ message: String) {
         guard isOn else { return }
