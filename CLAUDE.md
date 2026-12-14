@@ -49,9 +49,9 @@ line (`cli/`), which is the page's host and has only the first of its commands. 
   every harness share it. It starts at 0.1.0.
 - **No branch is left dangling before a version bump.** Every `dev-*` branch with work not yet in
   `dev-latest` is merged first, or set aside with the user's say. Squash merges leave a branch's
-  commits outside `dev-latest`, so `git log` can't tell: a branch is in when
-  `git merge-tree --write-tree origin/dev-latest <branch>` prints `dev-latest`'s own tree
-  (`git rev-parse origin/dev-latest^{tree}`). Check every branch, local and remote.
+  commits outside `dev-latest`, so `git log` can't tell: a branch is in when a merged pull request's
+  head is its tip (`gh pr list --state merged --head <branch> --json headRefOid`). A local branch
+  with no pull request is not in. Check every branch, local and remote.
 - A release carries that number on every platform it ships for. A platform released less often
   skips numbers; that is expected, not a mistake to correct.
 - A release is one GitHub release, tagged `v<version>`, with every platform's build attached:
