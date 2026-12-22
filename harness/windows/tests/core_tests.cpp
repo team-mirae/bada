@@ -1291,6 +1291,71 @@ void TestLearning() {
     Check(!fs::exists(off.dir / "learned.json"), "with learning off nothing is written");
 }
 
+// The presses with Alt the text service asks Windows for: exactly the ones the profile in effect
+// types something with.
+void TestAltPresses() {
+    Rig rig("alt", R"({"format": "bada-settings/2",
+      "engine": {"muhenkan": {"layout": "en-qwerty"}, "henkan": {"profiles": [
+        {"id": "ko", "name": "ko", "layouts": ["ko-2-set"]},
+        {"id": "ko-en", "name": "ko-en", "layouts": ["ko-2-set", "en-qwerty"]},
+        {"id": "kana", "name": "kana", "layouts": ["ja-kana"]},
+        {"id": "en", "name": "en", "layouts": ["en-qwerty"]}]}}})", Preset::kNoLanguageKeys, fs::path(BADA_ROOT) / "engine" / "data");
+    if (!rig.session) return;
+    Session& session = *rig.session;
+    Context ctx(session);
+    test::TextModel field;
+    auto has = [&](const char* code, bool shift) {
+        const std::vector<AltPress>& all = session.AltPresses();
+        return std::find(all.begin(), all.end(), AltPress{code, shift}) != all.end();
+    };
+    Check(TypingKeys().size() == 48 && ScanOf("BracketRight") == 0x1B && ScanOf("Space") == 0 && ScanOf("Backquote") == 0,
+          "the typing keys are 48");
+    for (const std::string& code : TypingKeys()) {
+        RawKey key;
+        key.scan = ScanOf(code);
+        if (CodeOf(key) != code) Check(false, code + " doesn't come back from its scan code");
+    }
+    Check(session.AltPresses().empty(), "muhenkan: Alt is the app's");
+    for (const char* profile : {"ko", "ko-en"}) {
+        ctx.Select(Mode::kHenkan, profile, field, {});
+        Check(has("BracketRight", false) && has("BracketRight", true) && has("Semicolon", false),
+              std::string(profile) + ": the marks with Alt are asked for");
+        Check(!has("KeyF", false) && !has("Digit1", false) && !has("Space", false),
+              std::string(profile) + ": Alt with a letter or a digit is the app's, and Alt+Space the window's");
+    }
+    ctx.Select(Mode::kHenkan, "kana", field, {});
+    Check(has("Digit1", false) && has("Slash", true) && !has("KeyF", false), "ja-kana: the digits too, and no letter");
+    ctx.Select(Mode::kHenkan, "en", field, {});
+    Check(session.AltPresses().empty(), "a profile of English only: none");
+
+    // Asking types nothing: what is staged in a field stays.
+    ctx.Select(Mode::kHenkan, "ko-en", field, {});
+    WriteFile(rig.dir / "dictionary.json", R"({"format": "nothing"})");
+    Type(ctx, field, {{"KeyG", "g"}, {"KeyK", "k"}});
+    session.Reload();
+    session.AltPresses();
+    Check(ctx.KeyDown(Key("KeyS", "s"), field, {}) && field.Marked() == "한", "asking in the middle of a word leaves the word: " + field.Marked());
+    Check(ctx.KeyDown(Key("BracketRight", "", kAlt), field, {}) && field.Text() == "한｢", "Alt+[ ends the word: " + field.Text());
+
+    // Every one it asks for is one it types something with.
+    for (const char* profile : {"ko", "ko-en", "kana"}) {
+        ctx.Select(Mode::kHenkan, profile, field, {});
+        const std::vector<AltPress> asked = session.AltPresses();
+        bool all = true;
+        for (const AltPress& press : asked) all &= ctx.KeyDown(Key(press.code.c_str(), "", Mods{false, true, press.shift, false}), field, {});
+        Check(all && !asked.empty(), std::string(profile) + ": all " + std::to_string(asked.size()) + " are eaten");
+        ctx.Flush(field, "harness");
+    }
+    session.Reload();
+    ctx.Select(Mode::kHenkan, "ko-en", field, {});
+    WriteFile(rig.dir / "dictionary.json", R"({"format": "nothing", "again": 1})");
+    session.Reload();
+    const auto start = std::chrono::steady_clock::now();
+    session.AltPresses();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    Check(ms < 100, "asking the engine takes " + std::to_string(ms) + " ms");
+}
+
 int main() {
     TestJsonAndKeys();
     TestDescribe();
@@ -1299,6 +1364,7 @@ int main() {
     TestApply();
     TestNewInstall();
     TestTyping();
+    TestAltPresses();
     TestData();
     TestToggleKey();
     TestTwoFieldsAndSecure();

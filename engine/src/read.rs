@@ -589,7 +589,7 @@ mod tests {
             "か？！（＿"
         );
         assert!(
-            super::read(&kana, &[Press { key: Key::Slash, layer: Layer::Alt }], None).is_none(),
+            super::read(&kana, &[Press { key: Key::KeyA, layer: Layer::Alt }], None).is_none(),
             "⌥ alone isn't the layout's"
         );
     }

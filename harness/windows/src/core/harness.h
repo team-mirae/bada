@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -71,6 +72,13 @@ struct Shared {
 std::string WriteShared(const Shared& shared);
 std::optional<Shared> ReadShared(const std::string& text);
 
+// A press with Alt, or with Alt and Shift.
+struct AltPress {
+    std::string code;
+    bool shift = false;
+    bool operator==(const AltPress& o) const { return code == o.code && shift == o.shift; }
+};
+
 class Session {
 public:
     struct Options {
@@ -99,6 +107,12 @@ public:
     const HarnessSettings& harness() const { return folder_.loaded().harness; }
     const SettingsFolder& folder() const { return folder_; }
     std::vector<Problem> problems() const { return folder_.problems(); }
+    // The presses with Alt that the profile in effect types something with (§7.5.1): none in
+    // muhenkan, where Alt is the app's. Windows gives a text service only the ones it asks for, and
+    // the app never gets those, so this is exactly what the engine takes: it is asked, in a text
+    // field of its own, once for each profile until the settings change. Alt+Space isn't among them,
+    // though the engine types a space with it: on Windows it opens the window's menu.
+    const std::vector<AltPress>& AltPresses();
     // Set when a key asked for henkan and there is no profile (§8.3); "" otherwise.
     const std::string& notice() const { return notice_; }
     // Goes up with every change of mode or profile, and of the settings.
@@ -164,6 +178,7 @@ private:
     std::uint64_t switches_ = 0;
     std::uint64_t polled_ms_ = 0;
     bool polled_ = false;
+    std::map<std::string, std::vector<AltPress>> alt_presses_;  // by profile
 };
 
 class Context {

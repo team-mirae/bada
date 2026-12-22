@@ -1,5 +1,7 @@
 #include "keys.h"
 
+#include <algorithm>
+
 namespace bada {
 namespace {
 
@@ -118,6 +120,27 @@ std::string CodeOf(const RawKey& key) {
         case vk::kHanja: return "Lang2";
     }
     return "Unidentified";
+}
+
+const std::vector<std::string>& TypingKeys() {
+    static const std::vector<std::string> keys = [] {
+        std::vector<std::string> out;
+        for (const char* code : kScan.codes) {
+            // 半角/全角 is a language key, and the ISO key isn't on a JIS keyboard.
+            if (code && std::string(code) != "Backquote" && std::string(code) != "IntlBackslash") out.push_back(code);
+        }
+        return out;
+    }();
+    return keys;
+}
+
+unsigned ScanOf(const std::string& code) {
+    const std::vector<std::string>& keys = TypingKeys();
+    if (std::find(keys.begin(), keys.end(), code) == keys.end()) return 0;
+    for (unsigned scan = 0; scan < 0x80; ++scan) {
+        if (kScan.codes[scan] && code == kScan.codes[scan]) return scan;
+    }
+    return 0;
 }
 
 bool IsModifierCode(const std::string& code) {

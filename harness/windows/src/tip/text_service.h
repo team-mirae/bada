@@ -110,9 +110,11 @@ private:
     // The context that has the keyboard on this thread, if any.
     Microsoft::WRL::ComPtr<ITfContext> FocusContext() const;
 
-    // A key through the harness. True: eaten.
+    // A key through the harness. True: eaten. `held`: Windows says it was down before.
     bool KeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam);
     bool KeyUp(ITfContext* context, WPARAM wparam, LPARAM lparam);
+    bool Pressed(ITfContext* context, const RawKey& key, bool held);
+    bool Released(ITfContext* context, const RawKey& key);
     RawKey MakeKey(WPARAM wparam, LPARAM lparam, bool up) const;
     ContextInfo Info() const;
     // After any call into the harness: the session's compartment, the lock, the indicator, the menu.
@@ -136,6 +138,15 @@ private:
     Around ReadAround(ITfContext* context, size_t before, size_t after);
     void ShowList();
     void ForwardKey(const RawKey& key);
+
+    // The keys held with Alt. TSF doesn't give them to a key event sink: it gives the text service
+    // the ones it asked for (preserved keys), and the app never gets those. So it asks for the ones
+    // the profile in effect types something with, and for none in muhenkan or in a password field.
+    void AskForAltKeys();
+    void DropAltKeys();
+    // The app saw Alt go down and not the key pressed with it: without this it takes Alt's release
+    // for Alt alone, which opens its menu.
+    void HideAltAlone();
 
     // The session's mode and profile (a global compartment), and the open/close mirror.
     std::optional<Shared> ReadSession();
@@ -205,6 +216,15 @@ private:
         bool pending = false;
     };
     Tested tested_, tested_up_;
+    // The keys asked for with Alt, as TSF has them, and what they were asked for from.
+    struct AltKey {
+        GUID guid = {};
+        TF_PRESERVEDKEY key = {};
+        AltPress press;
+    };
+    std::vector<AltKey> alt_keys_;
+    std::vector<AltPress> alt_presses_;
+    HKL alt_layout_ = nullptr;
     bool private_ = false;
     bool conversion_pinned_ = false;
     // What the lock must be, until the next key that isn't Caps Lock.

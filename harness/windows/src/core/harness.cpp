@@ -89,11 +89,33 @@ bool Session::Reload() {
     if (!folder_.Reload(*engine_)) return false;
     Validate();
     ++generation_;
+    alt_presses_.clear();
     for (const Problem& p : folder_.problems()) {
         Log(p.file + ": " + p.level + " " + p.code + (p.path.empty() ? "" : " at " + p.path) + ": " + p.message);
     }
     if (!harness().publish_state && options_.sink) options_.sink->Clear();
     return true;
+}
+
+const std::vector<AltPress>& Session::AltPresses() {
+    static const std::vector<AltPress> none;
+    if (state_.mode != Mode::kHenkan || !Find(state_.profile)) return none;
+    if (const auto known = alt_presses_.find(state_.profile); known != alt_presses_.end()) return known->second;
+    std::vector<AltPress> taken;
+    Engine field(*engine_);
+    if (field.ok() && ParseReply(field.Send(SelectEventJson(Mode::kHenkan, state_.profile))).ok) {
+        for (const std::string& code : TypingKeys()) {
+            for (const bool shift : {false, true}) {
+                Mods mods;
+                mods.alt = true;
+                mods.shift = shift;
+                const Reply r = ParseReply(field.Send(KeyEventJson(code, mods, false)));
+                if (r.ok && r.consumed) taken.push_back({code, shift});
+                field.Send(ResetEventJson());
+            }
+        }
+    }
+    return alt_presses_[state_.profile] = std::move(taken);
 }
 
 bool Session::Poll(std::uint64_t now_ms) {

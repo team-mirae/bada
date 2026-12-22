@@ -330,7 +330,11 @@ fn japanese_reads_and_changes_script() {
         field.key(key);
     }
     assert_eq!(field.key("alt+shift+Slash").preedit.text, "がっこう？");
-    assert_eq!(field.key("alt+Slash").commit, "がっこう？", "⌥ without ⇧ isn't the layout's");
+    assert_eq!(field.key("alt+KeyA").commit, "がっこう？", "⌥ + a letter key isn't the layout's");
+    // ⌥ alone types the unshifted character, full-width, staged too.
+    field.key("alt+Digit1");
+    assert_eq!(field.key("alt+Slash").preedit.text, "１／");
+    assert_eq!(field.key("alt+BracketRight").preedit.text, "１／『");
 }
 
 #[test]
@@ -345,13 +349,62 @@ fn text_ends_the_word_in_bada_roman() {
     assert_eq!(field.typed("pe-").preedit.text, "패", "- after e is a letter");
     assert_eq!(field.typed("-").commit, "패-", "and a hyphen elsewhere");
     assert_eq!(field.key("alt+Semicolon").commit, "·");
-    assert_eq!(field.key("alt+shift+BracketRight").commit, "{");
+    assert_eq!(field.key("shift+BracketRight").commit, "{");
+    assert_eq!(field.key("alt+BracketRight").commit, "｢");
+    assert_eq!(field.key("alt+shift+BracketRight").commit, "『");
+    assert_eq!(field.key("alt+shift+Digit1").commit, "!");
     assert_eq!(field.typed("1").commit, "1", "with nothing staged it is just typed");
     // Beside a layout that reads the key as more than text, it is staged as usual.
     let field = session.field(Some("mixed"));
     let out = field.typed("3");
     assert_eq!((out.commit.as_str(), out.consumed), ("", true));
     assert!(rows(&out).contains(&"あ"));
+}
+
+#[test]
+fn a_mark_with_option_ends_the_word_beside_a_layout_without_it() {
+    let session = Session::new(json!({
+        "ko": ["ko-2-set"], "ja": ["en-qwerty", "ja-romaji", "ko-2-set"],
+        "cjk": ["ko-2-set", "ja-romaji"], "kana": ["ko-2-set", "ja-kana"], "search": ["uni-symbols", "ko-2-set"],
+        "en": ["en-qwerty", "en-dvorak"]
+    }));
+    // Alone, a mark is text like any other: staged with the word.
+    let field = session.field(Some("ko"));
+    field.typed("gksrnr");
+    let out = field.key("alt+BracketRight");
+    assert_eq!((out.commit.as_str(), out.preedit.text.as_str(), out.consumed), ("", "한국｢", true));
+    assert_eq!(field.typed("gks").preedit.text, "한국｢한");
+    assert_eq!(field.key("alt+shift+Backslash").preedit.text, "한국｢한』");
+    // Beside English, which has no slot for it: the word is committed as it shows, then the mark.
+    let (models, ko, en) = (file("key-models.bin"), file("ko-words.tsv"), file("en-words.txt"));
+    let work = json!({"henkan": {"profiles": [{"id": "work", "name": "work", "layouts": ["en-qwerty", "ko-2-set", "ja-romaji"]}]}});
+    let ranked = Session::with_data(work, &[("key-models", &models), ("ko-words", &ko), ("en-words", &en)]);
+    let field = ranked.field(Some("work"));
+    for (typed, committed) in [("hello", "hello｢"), ("gksrnr", "한국｢")] {
+        field.typed(typed);
+        let out = field.key("alt+BracketRight");
+        assert_eq!((out.commit.as_str(), out.preedit.text.as_str(), out.consumed), (committed, "", true));
+    }
+    assert_eq!(field.typed("hello").preedit.text, "hello", "and English reads the word after it");
+    field.flush();
+    let out = field.key("alt+shift+BracketRight");
+    assert_eq!((out.commit.as_str(), out.preedit.text.as_str()), ("『", ""), "with nothing staged it is just typed");
+    // The mark is the first layout's that has one, whichever layout read the word.
+    let field = session.field(Some("ja"));
+    assert_eq!(field.key("alt+BracketRight").commit, "【");
+    assert_eq!(field.key("alt+Quote").commit, "‘", "only Korean has a mark there");
+    // Every layout has a slot for it: staged, with a row for each.
+    let field = session.field(Some("cjk"));
+    let out = field.key("alt+BracketRight");
+    assert_eq!((out.commit.as_str(), rows(&out)), ("", vec!["｢", "【"]));
+    // JIS kana's digits, which 2-set lacks; and a search beside it.
+    let field = session.field(Some("kana"));
+    assert_eq!(field.key("alt+Digit1").commit, "１");
+    assert_eq!(session.field(Some("search")).key("alt+Semicolon").commit, "·");
+    // No layout has it: ⌥ + a key is the app's, as before.
+    let field = session.field(Some("en"));
+    let out = field.key("alt+BracketRight");
+    assert_eq!((out.commit.as_str(), out.consumed), ("", false));
 }
 
 #[test]

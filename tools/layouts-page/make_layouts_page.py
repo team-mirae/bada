@@ -1,7 +1,7 @@
 """Draws bada's stock typing layouts on a JIS keyboard as one static HTML page.
 Sources: bada ime's layout files (QWERTY, 2-set, bada roman, romaji, kana); standard Dvorak, Colemak and
 US ANSI symbols, written out below."""
-import html, json, sys
+import html, json, pathlib, sys
 
 LAYOUTS = sys.argv[1]          # bada-ime/docs/layouts
 OUT = sys.argv[2]
@@ -72,6 +72,8 @@ kts = {k: v for k, v in load("10-kts").items() if v != JIS[k]}
 kts[("IntlYen", 0)] = ("₩", "x")              # the Korean layouts type ₩ where ¥ is (owner, 2026-11-24)
 bada_roman = {k: v for k, v in load("15-bada-roman").items() if v != JIS[k]}
 bada_roman[("Semicolon", 0)] = ("sep", "x")      # ; separates syllables (the file's "break")
+for code in ("BracketRight", "Backslash"):       # ⇧[ and ⇧] are { and } again: 「 」 went to ⌥ (owner, 2026-12-23)
+    del bada_roman[(code, 1)]
 print("bada roman differs from JIS on:", {slot_name(*k): v[0] for k, v in bada_roman.items()})
 # US ANSI symbols by key position; the ` ~ key, which JIS lacks as a typing key, goes on ろ.
 qwerty_us = pairs({}, {"Digit2": "2@", "Digit6": "6^", "Digit7": "7&", "Digit8": "8*", "Digit9": "9(", "Digit0": "0)",
@@ -82,10 +84,13 @@ romaji = {("Minus", 0): ("ー", "k"), ("Comma", 0): ("、", "k"), ("Period", 0):
           ("Slash", 0): ("・", "k"), ("BracketRight", 0): ("「", "k"), ("Backslash", 0): ("」", "k")}
 
 ASCII = [chr(i) for i in range(0x21, 0x7F) if not chr(i).isalpha()]
-# JIS kana's ⌥⇧ layer (bada ime 0.3.1, docs/layouts/20-kana.md): a number or symbol key's shifted JIS
-# character, full-width.
-KANA_ALT = {c: chr(ord(JIS[(c, 1)][0]) + 0xFEE0) for c in KEYS if JIS[(c, 0)][1] == "x"}
-assert KANA_ALT["Digit1"] == "！" and KANA_ALT["Digit0"] == "０" and KANA_ALT["IntlRo"] == "＿" and len(KANA_ALT) == 22
+STOCK = pathlib.Path(__file__).resolve().parents[2] / "engine" / "layouts"
+
+
+def option_layers(id_):
+    """What each key types with ⌥ and with ⌥⇧, from bada's own layout file."""
+    keys = json.loads((STOCK / (id_ + ".json")).read_text(encoding="utf-8"))["keys"]
+    return {c: tuple((keys.get(c, {}).get(layer) or {"t": ""})["t"] for layer in ("alt", "alt_shift")) for c in KEYS}
 
 
 def board(over, proposals=None):
@@ -129,7 +134,8 @@ def key_html(code, slots, alt=None):
         if v["st"] == "prop":
             tip = "Moved here for JIS. The JIS legend on this slot: %s" % (v["was"] or "nothing")
         return '<span class="%s %s" title="%s">%s</span>' % (which, v["st"], E(tip), E(v["t"]))
-    al = '<span class="al" title="⌥⇧ + key (Alt+Shift off the Mac)">%s</span>' % E(alt[code]) if alt and code in alt else ""
+    al = "".join('<span class="%s" title="%s">%s</span>' % (c, tip, E(t)) for c, tip, t in zip(
+        ("ao", "al"), ("⌥ + key (Alt off the Mac)", "⌥⇧ + key (Alt+Shift off the Mac)"), (alt or {}).get(code, ())) if t)
     return '<div class="%s" style="--w:1">%s%s%s</div>' % (cls, legend(s, "sh"), legend(p, "pl"), al)
 
 
@@ -166,18 +172,20 @@ BOARDS = [
          props={("Digit0", 1): "+"},
          text="Colemak's letters, with its own pair on P. The JIS ; key types o, so + had no key left and moved to ⇧0. : is on two keys."),
     dict(id="ko-2-set", title="Korean - 2-set", tag="KS X 5002", over=kts,
-         text="Jamo on the letter keys, with ⇧ for ㅃ ㅉ ㄸ ㄲ ㅆ ㅒ ㅖ. ¥ types ₩, as in every Korean layout; no other symbol key is touched."),
+         alt=option_layers("ko-2-set"),
+         text="Jamo on the letter keys, with ⇧ for ㅃ ㅉ ㄸ ㄲ ㅆ ㅒ ㅖ. ¥ types ₩, as in every Korean layout; no other symbol key is touched. In blue on the right: Korean marks, with ⌥ below and ⌥⇧ above."),
     dict(id="ko-bada-roman", title="Korean - bada roman", tag="bada ime's layout 15", over=bada_roman,
-         alt={c: JIS[(c, 1)][0] for c in KEYS if JIS[(c, 0)][1] == "x"}, missing=[],
-         note="{ and } are on ⌥⇧ + [ and ], with the other shifted JIS characters (blue, top right). ⌥; is the middle dot ·.",
-         text="Korean typed as it is romanized (hanguk 한국) on the QWERTY letters, with an English dictionary and Japanese on'yomi shortcuts. Its own symbol keys: ¥ is ₩, ⇧0 is +, ⇧[ and ⇧] are 「 and 」, and ; separates syllables, with ⇧; typing ;."),
-    dict(id="ja-romaji", title="Japanese - Romaji", tag="", over=romaji, missing=[],
+         alt=option_layers("ko-bada-roman"), missing=[],
+         note="In blue on the right: the marks of 2-set, with ⌥ below and ⌥⇧ above. ⌥⇧ + a number key types its shifted JIS character.",
+         text="Korean typed as it is romanized (hanguk 한국) on the QWERTY letters, with an English dictionary and Japanese on'yomi shortcuts. Its own symbol keys: ¥ is ₩, ⇧0 is +, and ; separates syllables, with ⇧; typing ;."),
+    dict(id="ja-romaji", title="Japanese - Romaji", tag="", over=romaji, alt=option_layers("ja-romaji"), missing=[],
+         summary="， ． ［ ］",
          note="Digits and the other symbols are typed full-width, and the half-width forms are rows of the menu.",
-         text="The letters spell kana. Six keys type Japanese punctuation."),
-    dict(id="ja-kana", title="Japanese - Kana", tag="JIS X 6002", over=kana, alt=KANA_ALT,
-         summary="1–9, the unshifted symbols, and anything half-width",
-         note="As on any JIS kana keyboard, and as bada ime 0.3.1 has it. In a profile with an English layout these come from that layout.",
-         text="Kana on all 48 keys. ⇧ gives the small kana, を and 、 。 ・ 「 」; on the other keys it does nothing. In blue at the top right: ⌥⇧ + key (Alt+Shift off the Mac) types the key's shifted JIS character, full-width."),
+         text="The letters spell kana. Six keys type Japanese punctuation. In blue on the right: Japanese marks, with ⌥ below and ⌥⇧ above."),
+    dict(id="ja-kana", title="Japanese - Kana", tag="JIS X 6002", over=kana, alt=option_layers("ja-kana"),
+         summary="［ ］, and anything half-width",
+         note="In a profile with an English layout these come from that layout.",
+         text="Kana on all 48 keys. ⇧ gives the small kana, を and 、 。 ・ 「 」; on the other keys it does nothing. In blue on the right: ⌥ + key (Alt off the Mac) types the key's JIS character, full-width, and ⌥⇧ its shifted one; ⌥[ and ⌥] are 『 and 』."),
 ]
 
 sections, summary = [], []
