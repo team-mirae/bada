@@ -57,6 +57,11 @@ struct RawKey {
 // (VK_PACKET), is "Unidentified": the engine commits what is staged and passes it on.
 std::string CodeOf(const RawKey& key);
 
+// The 48 typing keys of a JIS keyboard, by code (the standard, §7.5.1).
+const std::vector<std::string>& TypingKeys();
+// The scan code of one of them. 0: not one.
+unsigned ScanOf(const std::string& code);
+
 // A modifier's own key: ShiftLeft, ControlRight, AltLeft, MetaRight and so on, and Num Lock and
 // Scroll Lock. Its press belongs to the next key: it never goes to the engine, and never commits.
 bool IsModifierCode(const std::string& code);

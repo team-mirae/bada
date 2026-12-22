@@ -223,6 +223,13 @@ can't name the part, since the harness id has dots: set the whole part with
   Windows' layout has, and the harness inserts the text itself unless Windows' layout would type the
   same. Under the Japanese layout Windows types the JIS legends itself, so those keys reach the app.
 
+- **Alt + a key** (§7.5.1). Windows 11 doesn't give a text service the keys pressed with Alt: only the
+  ones it asked TSF for (preserved keys), and the app never gets those, taken or not. So bada asks for
+  exactly the ones the profile in effect types something with, and for none in muhenkan or in a
+  password field: there Alt is the app's. Which ones they are, the engine says
+  (`Session::AltPresses`). Alt+Space stays the window's menu. After each one bada injects an
+  unassigned key (0xE8), or the app would take Alt's release for Alt pressed alone and open its menu.
+
 ## The state, for other programs
 
 bada publishes the engine's state and its own (§6.7) in a block of shared memory,
@@ -328,7 +335,10 @@ and should be checked on a desktop once, with the IME registered and added (abov
 3. A password field (a website's sign-in, a Windows credential prompt): nothing composes, and
    `bada_state.exe --watch` shows `"secure":true` with nothing typed.
 4. A click elsewhere in the text, and an app that ends the composition, commit what is staged.
-5. The JIS language keys by hand on a PC JIS keyboard (injected keys can't stand in for the physical
+5. In a Korean profile, Alt+[ and Alt+Shift+[ (｢ and 『) in a browser, in Notepad and in a terminal:
+   the mark is typed once, and releasing Alt doesn't open the app's menu. Then, in the same profile,
+   Alt+F still opens the menu, and in muhenkan Alt+[ goes to the app.
+6. The JIS language keys by hand on a PC JIS keyboard (injected keys can't stand in for the physical
    ones): 無変換, 変換, カタカナ/ひらがな, and 半角/全角 for full-width / half-width.
 
 ## Limitations
@@ -342,6 +352,8 @@ and should be checked on a desktop once, with the IME registered and added (abov
   (`GUID_PROP_LANGID`) or showing it as an interim character doesn't change it. Only being listed
   under Korean too would, which the design doesn't do. Measured on Windows 11 with Notepad
   11.2609.11.0 (`riched20.dll` 16.0.20330.42276).
+- **A binding with Alt doesn't run** (`alt+F13`, `ctrl+alt+shift+meta+Space`): Windows doesn't give
+  bada the press (Keys, above), and bada asks only for the ones a layout types with.
 
 ## Sending from another machine
 

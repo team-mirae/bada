@@ -37,6 +37,11 @@ inline constexpr GUID kDisplayAttributeFixed = {0x9197b9d4, 0x5d36, 0x4935, {0xb
 // picked: {FC87C3BB-2087-41F7-ABA7-A45B1E7217AD}
 inline constexpr GUID kDisplayAttributePicked = {0xfc87c3bb, 0x2087, 0x41f7, {0xab, 0xa7, 0xa4, 0x5b, 0x1e, 0x72, 0x17, 0xad}};
 
+// The presses with Alt the text service asks TSF for (preserved keys), each under a GUID of its own:
+// this one, with the key's scan code in Data2 and 1 in Data3 for Shift.
+// {3E1B6C52-0000-0000-9D47-6B0F52C8A7E1}
+inline constexpr GUID kAltKey = {0x3e1b6c52, 0x0000, 0x0000, {0x9d, 0x47, 0x6b, 0x0f, 0x52, 0xc8, 0xa7, 0xe1}};
+
 // The input indicator's mode button (Windows 8 and later), Windows' value.
 // {2C77A81E-41CC-4178-A3A7-5F8A987568E6}
 inline constexpr GUID kLangBarItemInputMode = {0x2c77a81e, 0x41cc, 0x4178, {0xa3, 0xa7, 0x5f, 0x8a, 0x98, 0x75, 0x68, 0xe6}};

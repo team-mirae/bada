@@ -181,6 +181,88 @@ private:
     std::function<void(TfEditCookie)> body_;
 };
 
+// TSF takes no key from a text service it didn't activate itself: neither its key event sink nor the
+// keys it asks for with Alt. So a text service activated by hand is given this in the thread
+// manager's place. It is the thread manager in everything else, and only notes the preserved keys,
+// refusing what TSF refuses: no key, or one that is asked for already.
+class Threads final : public ITfThreadMgr, public ITfKeystrokeMgr {
+public:
+    void Attach(ITfThreadMgr* real) { real_ = real; }
+    void Detach() { real_.Reset(); }
+    // The GUID `key` was asked for under; nullptr when it wasn't.
+    const GUID* Asked(const TF_PRESERVEDKEY& key) const {
+        for (const Kept& k : kept_) {
+            if (k.key.uVKey == key.uVKey && k.key.uModifiers == key.uModifiers) return &k.guid;
+        }
+        return nullptr;
+    }
+    size_t asked() const { return kept_.size(); }
+
+    // IUnknown: the test's Host owns it.
+    STDMETHODIMP QueryInterface(REFIID riid, void** object) override {
+        if (riid == IID_IUnknown || riid == IID_ITfThreadMgr) *object = static_cast<ITfThreadMgr*>(this);
+        else if (riid == IID_ITfKeystrokeMgr) *object = static_cast<ITfKeystrokeMgr*>(this);
+        else return real_->QueryInterface(riid, object);
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+
+    // ITfThreadMgr
+    STDMETHODIMP Activate(TfClientId* id) override { return real_->Activate(id); }
+    STDMETHODIMP Deactivate() override { return real_->Deactivate(); }
+    STDMETHODIMP CreateDocumentMgr(ITfDocumentMgr** document) override { return real_->CreateDocumentMgr(document); }
+    STDMETHODIMP EnumDocumentMgrs(IEnumTfDocumentMgrs** list) override { return real_->EnumDocumentMgrs(list); }
+    STDMETHODIMP GetFocus(ITfDocumentMgr** focus) override { return real_->GetFocus(focus); }
+    STDMETHODIMP SetFocus(ITfDocumentMgr* focus) override { return real_->SetFocus(focus); }
+    STDMETHODIMP AssociateFocus(HWND window, ITfDocumentMgr* document, ITfDocumentMgr** before) override {
+        return real_->AssociateFocus(window, document, before);
+    }
+    STDMETHODIMP IsThreadFocus(BOOL* focus) override { return real_->IsThreadFocus(focus); }
+    STDMETHODIMP GetFunctionProvider(REFCLSID clsid, ITfFunctionProvider** provider) override {
+        return real_->GetFunctionProvider(clsid, provider);
+    }
+    STDMETHODIMP EnumFunctionProviders(IEnumTfFunctionProviders** list) override { return real_->EnumFunctionProviders(list); }
+    STDMETHODIMP GetGlobalCompartment(ITfCompartmentMgr** compartments) override {
+        return real_->GetGlobalCompartment(compartments);
+    }
+
+    // ITfKeystrokeMgr
+    STDMETHODIMP PreserveKey(TfClientId, REFGUID guid, const TF_PRESERVEDKEY* key, const WCHAR*, ULONG) override {
+        if (!key || !key->uVKey) return E_INVALIDARG;
+        if (Asked(*key)) return TF_E_ALREADY_EXISTS;
+        kept_.push_back({guid, *key});
+        return S_OK;
+    }
+    STDMETHODIMP UnpreserveKey(REFGUID guid, const TF_PRESERVEDKEY* key) override {
+        const size_t before = kept_.size();
+        std::erase_if(kept_, [&](const Kept& k) {
+            return IsEqualGUID(k.guid, guid) && k.key.uVKey == key->uVKey && k.key.uModifiers == key->uModifiers;
+        });
+        return kept_.size() < before ? S_OK : E_INVALIDARG;
+    }
+    STDMETHODIMP AdviseKeyEventSink(TfClientId, ITfKeyEventSink*, BOOL) override { return S_OK; }
+    STDMETHODIMP UnadviseKeyEventSink(TfClientId) override { return S_OK; }
+    STDMETHODIMP GetForeground(CLSID*) override { return E_NOTIMPL; }
+    STDMETHODIMP TestKeyDown(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+    STDMETHODIMP TestKeyUp(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+    STDMETHODIMP KeyDown(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+    STDMETHODIMP KeyUp(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+    STDMETHODIMP GetPreservedKey(ITfContext*, const TF_PRESERVEDKEY*, GUID*) override { return E_NOTIMPL; }
+    STDMETHODIMP IsPreservedKey(REFGUID, const TF_PRESERVEDKEY*, BOOL*) override { return E_NOTIMPL; }
+    STDMETHODIMP SetPreservedKeyDescription(REFGUID, const WCHAR*, ULONG) override { return E_NOTIMPL; }
+    STDMETHODIMP GetPreservedKeyDescription(REFGUID, BSTR*) override { return E_NOTIMPL; }
+    STDMETHODIMP SimulatePreservedKey(ITfContext*, REFGUID, BOOL*) override { return E_NOTIMPL; }
+
+private:
+    struct Kept {
+        GUID guid;
+        TF_PRESERVEDKEY key;
+    };
+    ComPtr<ITfThreadMgr> real_;
+    std::vector<Kept> kept_;
+};
+
 enum class How { kDll, kClsid, kProfile };
 
 // The app: a TSF thread, one document, and the text service on it.
@@ -224,16 +306,22 @@ public:
     // The published state, as another program reads it.
     json::Value State() const;
     bool profile_activated() const { return how_ == How::kProfile; }
+    // How many keys with Alt the text service asks for now (the by-hand paths).
+    size_t asked() const { return given_.asked(); }
 
 private:
     bool Down(const KeySpec& key);
     void Up(const KeySpec& key);
+    // A key pressed with Alt held, on the by-hand paths, as TSF treats one: the text service gets it
+    // only if it asked for it (a preserved key), once, and then the app doesn't.
+    bool DownWithAlt(ITfContext* context, WORD vk);
     void AppKey(const KeySpec& key, WORD vk);
     WORD VkOf(const KeySpec& key) const;
     void ApplyState();
     LPARAM Param(const KeySpec& key, bool up) const {
         return static_cast<LPARAM>(1 | (static_cast<LPARAM>(key.scan) << 16) | (key.extended ? (LPARAM{1} << 24) : 0) |
-                                   (up ? (LPARAM{3} << 30) : 0) | (was_down_ && !up ? (LPARAM{1} << 30) : 0));
+                                   (up ? (LPARAM{3} << 30) : 0) | (was_down_ && !up ? (LPARAM{1} << 30) : 0) |
+                                   ((state_[VK_MENU] & 0x80) ? (LPARAM{1} << 29) : 0));
     }
     // The next press comes as Windows reports a key it thinks is still down (lParam bit 30).
     bool was_down_ = false;
@@ -241,6 +329,7 @@ private:
     How how_ = How::kDll;
     HMODULE module_ = nullptr;
     ComPtr<ITfThreadMgr> threads_;
+    Threads given_;  // the thread manager a text service activated by hand gets
     ComPtr<ITfKeystrokeMgr> keystrokes_;
     TfClientId app_ = TF_CLIENTID_NULL;
     ComPtr<ITfDocumentMgr> document_, other_document_;
@@ -306,13 +395,14 @@ bool Host::Start(How how, const std::wstring& dll, std::string* error) {
             return *error = text, false;
         }
         // TSF's part of an activation, by hand: a client id for the class, and ActivateEx. TSF
-        // won't route keys to a TIP it didn't activate itself (AdviseKeyEventSink is refused), so
+        // won't route keys to a TIP it didn't activate itself (see Threads), so
         // the keys are fed to the TIP's key sink directly (Down/Up): the same OnTestKeyDown →
         // harness path TSF would drive, on the real text store, with real edit sessions.
         ComPtr<ITfClientId> ids;
         TfClientId id = TF_CLIENTID_NULL;
         if (FAILED(threads_.As(&ids)) || FAILED(ids->GetClientId(kClsid, &id))) return *error = "no client id", false;
-        if (FAILED(tip_->ActivateEx(threads_.Get(), id, 0))) return *error = "ActivateEx failed", false;
+        given_.Attach(threads_.Get());
+        if (FAILED(tip_->ActivateEx(&given_, id, 0))) return *error = "ActivateEx failed", false;
         if (FAILED(tip_.As(&sink_))) return *error = "the text service is no key event sink", false;
     }
     threads_->SetFocus(document_.Get());
@@ -323,7 +413,9 @@ bool Host::Start(How how, const std::wstring& dll, std::string* error) {
 void Host::Stop() {
     sink_.Reset();
     if (tip_) tip_->Deactivate();
+    if (tip_ && !profiles_) Check(given_.asked() == 0, "deactivated: no key with Alt is asked for any more");
     tip_.Reset();
+    given_.Detach();
     if (profiles_) profiles_->DeactivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, bada::tip::kLanguage, kClsid, kProfile, nullptr, TF_IPPMF_FORPROCESS);
     profiles_.Reset();
     if (document_) document_->Pop(TF_POPF_ALL);
@@ -359,7 +451,9 @@ bool Host::Down(const KeySpec& key) {
     ApplyState();
     ITfContext* context = other_focused_ ? other_context_.Get() : context_.Get();
     BOOL eaten = FALSE;
-    if (sink_) {
+    if (sink_ && (state_[VK_MENU] & 0x80)) {
+        eaten = DownWithAlt(context, vk);
+    } else if (sink_) {
         // Fed to the TIP directly (the by-hand paths). OnTestKeyDown runs the harness; a key it
         // ate is reported again to OnKeyDown, which takes the cached result, as TSF does.
         sink_->OnTestKeyDown(context, vk, Param(key, false), &eaten);
@@ -374,6 +468,18 @@ bool Host::Down(const KeySpec& key) {
     return eaten != FALSE;
 }
 
+bool Host::DownWithAlt(ITfContext* context, WORD vk) {
+    TF_PRESERVEDKEY key = {vk, TF_MOD_ALT};
+    if (state_[VK_SHIFT] & 0x80) key.uModifiers |= TF_MOD_SHIFT;
+    if (state_[VK_CONTROL] & 0x80) key.uModifiers |= TF_MOD_CONTROL;
+    const GUID* asked = given_.Asked(key);
+    if (!asked) return false;
+    const GUID guid = *asked;
+    BOOL eaten = FALSE;
+    sink_->OnPreservedKey(context, guid, &eaten);
+    return true;
+}
+
 void Host::Up(const KeySpec& key) {
     const WORD vk = VkOf(key);
     state_[vk] &= 1;
@@ -383,7 +489,9 @@ void Host::Up(const KeySpec& key) {
     ApplyState();
     ITfContext* context = other_focused_ ? other_context_.Get() : context_.Get();
     BOOL eaten = FALSE;
-    if (sink_) {
+    if (sink_ && (state_[VK_MENU] & 0x80)) {
+        // Nor does it say when a key held with Alt was let go.
+    } else if (sink_) {
         sink_->OnTestKeyUp(context, vk, Param(key, true), &eaten);
         BOOL again = FALSE;
         sink_->OnKeyUp(context, vk, Param(key, true), &again);
@@ -732,6 +840,42 @@ void Run(Host& host, const fs::path& dir, const std::wstring& self, const std::w
     host.Press("Space");
     CheckEq(host.Text(), "gk ", "Space commits the row shown");
     store.Clear();
+
+    // --- Keys held with Alt: Windows gives a text service only the ones it asked for, and the app
+    // never gets those. So each profile asks for the marks its layouts have, and muhenkan for none.
+    host.Press("Convert");
+    CheckEq(ModeOf(host.State()), "henkan/ko", "the profile ko");
+    host.Type("KeyG KeyK KeyS");
+    Check(host.Press("A-BracketRight"), "Alt+[ is asked for, and eaten");
+    host.Press("A-S-BracketRight");
+    host.Press("A-Semicolon");
+    host.Press("Space");
+    CheckEq(host.Text(), "\xED\x95\x9C\xEF\xBD\xA2\xE3\x80\x8E\xC2\xB7 ", "ko-2-set: a word, Alt+[, Alt+Shift+[ and Alt+;");
+    Check(!host.Press("A-KeyF") && !host.Press("A-Digit1") && !host.Press("C-A-BracketRight"),
+          "Alt with a letter or a digit, and Ctrl+Alt, stay the app's");
+    store.Clear();
+    host.Press("F13");
+    host.Type("KeyG KeyK KeyS A-BracketRight");
+    CheckEq(host.Text(), "\xED\x95\x9C\xEF\xBD\xA2", "beside English: Alt+[ ends the word");
+    store.Clear();
+    host.Press("NonConvert");
+    Check(host.asked() == 0, "muhenkan: no key with Alt is asked for");
+    Check(!host.Press("A-BracketRight") && host.Text().empty(), "muhenkan asks for none: Alt+[ is the app's");
+    host.Press("Convert");
+    Check(host.Press("A-BracketRight"), "back in henkan it is asked for again");
+    host.Press("Space");
+    store.Clear();
+    // A password field. TSF reports no change of focus on a desktop nobody is viewing, so here the
+    // press finds out: it is handed back to the app, and no more are asked for.
+    host.FocusOther(true);
+    host.Press("A-BracketRight");
+    Check(host.asked() == 0 && host.other().text().empty(), "a field with the keyboard off: nothing typed, and none asked for");
+    Check(!host.Press("A-BracketRight"), "…and the next Alt+[ is the app's");
+    host.FocusMain();
+    host.FocusOther(false);
+    host.FocusMain();
+    store.Clear();
+    host.Press("F13");
 
     // --- `ask` (§6.3): 半角/全角 with nothing staged asks for the selection, once, and replaces it.
     host.Press("NonConvert");

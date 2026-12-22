@@ -37,6 +37,8 @@ constexpr bool kKeepTextWithoutComposition = true;
 constexpr ULONGLONG kOwnTermination = 100;
 // Our injected Caps Lock press comes back through the key sink within this long.
 constexpr ULONGLONG kLockEcho = 500;
+// A virtual key no keyboard has and no app does anything with (winuser.h: unassigned).
+constexpr WORD kNoKey = 0xE8;
 // How many text fields a thread keeps an engine for. The one least recently used goes first.
 constexpr size_t kMaxFields = 16;
 // The most text read around the caret for the engine, in characters.
@@ -341,6 +343,7 @@ STDMETHODIMP TextService::Deactivate() {
     if (thread_mgr_) {
         ComPtr<ITfLangBarItemMgr> items;
         if (lang_bar_ && SUCCEEDED(thread_mgr_.As(&items))) items->RemoveItem(lang_bar_);
+        DropAltKeys();
         ComPtr<ITfKeystrokeMgr> keystrokes;
         if (SUCCEEDED(thread_mgr_.As(&keystrokes))) keystrokes->UnadviseKeyEventSink(client_id_);
         ComPtr<ITfSource> source;
@@ -603,7 +606,14 @@ RawKey TextService::MakeKey(WPARAM wparam, LPARAM lparam, bool up) const {
 }
 
 bool TextService::KeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam) {
-    const RawKey key = MakeKey(wparam, lparam, false);
+    return Pressed(context, MakeKey(wparam, lparam, false), (lparam & (LPARAM{1} << 30)) != 0);
+}
+
+bool TextService::KeyUp(ITfContext* context, WPARAM wparam, LPARAM lparam) {
+    return Released(context, MakeKey(wparam, lparam, true));
+}
+
+bool TextService::Pressed(ITfContext* context, const RawKey& key, bool held) {
     const std::string code = CodeOf(key);
     if (code.empty()) return false;
     Process& process = GetProcess();
@@ -644,14 +654,13 @@ bool TextService::KeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam) {
     // The table's own keys, for the log: never a key that types.
     if (harness_key && !IsModifierCode(code)) {
         log::Write(L"key %hs: vk %#x scan %#x%s, %hs -> %hs", code.c_str(), key.vk, key.scan,
-                   (lparam & (LPARAM{1} << 30)) ? L" (marked as held)" : L"", eaten ? "eaten" : "passed",
+                   held ? L" (marked as held)" : L"", eaten ? "eaten" : "passed",
                    session.ModeText().c_str());
     }
     return eaten;
 }
 
-bool TextService::KeyUp(ITfContext* context, WPARAM wparam, LPARAM lparam) {
-    const RawKey key = MakeKey(wparam, lparam, true);
+bool TextService::Released(ITfContext* context, const RawKey& key) {
     const std::string code = CodeOf(key);
     if (code.empty()) return false;
     Process& process = GetProcess();
@@ -679,6 +688,7 @@ void TextService::AfterHarness() {
         WriteSession();
     }
     SetOpen(session.mode() == Mode::kHenkan);
+    AskForAltKeys();
     if (const std::optional<bool> wanted = session.TakeLockWanted()) lock_target_ = wanted;
     ReconcileLock();
     UpdateIndicator();
@@ -705,6 +715,56 @@ void TextService::ReconcileLock() {
         lock_injected_tick_ = 0;
         log::Write(L"Caps Lock: SendInput failed (%lu)", GetLastError());
     }
+}
+
+void TextService::AskForAltKeys() {
+    Process& process = GetProcess();
+    if (!process.session || !active_ || !thread_mgr_) return;
+    static const std::vector<AltPress> none;
+    const std::vector<AltPress>& wanted = private_ || process.off ? none : process.session->AltPresses();
+    // TSF knows a key by its virtual key, which the keyboard layout gives it.
+    const HKL layout = GetKeyboardLayout(0);
+    if (wanted == alt_presses_ && (wanted.empty() || layout == alt_layout_)) return;
+    DropAltKeys();
+    alt_presses_ = wanted;
+    alt_layout_ = layout;
+    ComPtr<ITfKeystrokeMgr> keystrokes;
+    if (FAILED(thread_mgr_.As(&keystrokes))) return;
+    for (const AltPress& press : wanted) {
+        AltKey key;
+        key.press = press;
+        const unsigned scan = ScanOf(press.code);
+        key.key.uVKey = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout);
+        key.key.uModifiers = TF_MOD_ALT | (press.shift ? TF_MOD_SHIFT : 0);
+        if (!key.key.uVKey) continue;
+        key.guid = kAltKey;
+        key.guid.Data2 = static_cast<unsigned short>(scan);
+        key.guid.Data3 = press.shift ? 1 : 0;
+        const HRESULT hr = keystrokes->PreserveKey(client_id_, key.guid, &key.key, L"", 0);
+        if (FAILED(hr)) {
+            log::Write(L"Alt%s+%hs: TSF won't give it (%#lx)", press.shift ? L"+Shift" : L"", press.code.c_str(), hr);
+            continue;
+        }
+        alt_keys_.push_back(std::move(key));
+    }
+}
+
+void TextService::DropAltKeys() {
+    ComPtr<ITfKeystrokeMgr> keystrokes;
+    if (!alt_keys_.empty() && thread_mgr_ && SUCCEEDED(thread_mgr_.As(&keystrokes))) {
+        for (const AltKey& key : alt_keys_) keystrokes->UnpreserveKey(key.guid, &key.key);
+    }
+    alt_keys_.clear();
+    alt_presses_.clear();
+}
+
+void TextService::HideAltAlone() {
+    INPUT in[2] = {};
+    in[0].type = in[1].type = INPUT_KEYBOARD;
+    in[0].ki.wVk = in[1].ki.wVk = kNoKey;
+    in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    in[0].ki.dwExtraInfo = in[1].ki.dwExtraInfo = static_cast<ULONG_PTR>(kInjectedMark);
+    if (SendInput(2, in, sizeof(INPUT)) != 2) log::Write(L"after a key with Alt: SendInput failed (%lu)", GetLastError());
 }
 
 void TextService::ForwardKey(const RawKey& key) {
@@ -828,8 +888,31 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext* context, WPARAM wparam, LPARAM lpa
     return S_OK;
 }
 
-STDMETHODIMP TextService::OnPreservedKey(ITfContext*, REFGUID, BOOL* eaten) {
+STDMETHODIMP TextService::OnPreservedKey(ITfContext* context, REFGUID guid, BOOL* eaten) {
+    // A key held with Alt that AskForAltKeys asked for. TSF calls this once for a press, and for
+    // each repeat, and never says when the key was let go: the press is the whole key.
     *eaten = FALSE;
+    auto asked = [&] {
+        return std::find_if(alt_keys_.begin(), alt_keys_.end(), [&](const AltKey& k) { return IsEqualGUID(k.guid, guid) != 0; });
+    };
+    const auto found = asked();
+    if (found == alt_keys_.end() || Injected()) return S_OK;
+    tested_ = {};
+    RawKey key;
+    key.vk = found->key.uVKey;
+    key.scan = ScanOf(found->press.code);
+    key.mods.alt = true;
+    key.mods.shift = found->press.shift;
+    key.caps = (GetKeyState(VK_CAPITAL) & 1) != 0;
+    *eaten = Pressed(context, key, false) ? TRUE : FALSE;
+    Released(context, key);
+    if (*eaten) {
+        HideAltAlone();
+    } else if (asked() == alt_keys_.end()) {
+        // The field turned out to be a password field, or the settings changed: the key is the
+        // app's, and TSF doesn't hand it over by itself.
+        ForwardKey(key);
+    }
     return S_OK;
 }
 
@@ -1040,6 +1123,9 @@ void TextService::AdviseCompartments(bool on) {
 STDMETHODIMP TextService::OnChange(REFGUID guid) {
     if (IsEqualGUID(guid, kSessionCompartment)) {
         FollowSession();
+        Process& process = GetProcess();
+        std::lock_guard<std::recursive_mutex> lock(process.mutex);
+        AskForAltKeys();
     } else if (IsEqualGUID(guid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) && thread_mgr_) {
         // The open/close compartment only mirrors the mode. Windows closes it when a profile
         // activates, so a change from elsewhere is put back: the key table, the indicator and the
