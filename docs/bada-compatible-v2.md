@@ -529,10 +529,10 @@ left a character with no key, it takes a free slot. The boards are drawn in
 | `en-qwerty-us` | A US keyboard's symbols, key for key by position: ⇧2 `@`, ⇧6 `^`, ⇧7 `&`, ⇧8 `*`, ⇧9 `(`, ⇧0 `)`, `- _`, `= +` on the ^ key, `[ {` on @, `] }` on [, `\ \|` on ], `; :`, `' "` on : | `` ` `` and `~` on ろ (plain, ⇧) | nothing. ¥ stays `¥`, with `\|` on ⇧¥ as well as on ⇧] |
 | `en-dvorak` | Dvorak's letters and its own symbol places: `' "` on Q, `, <` on W, `. >` on E, `; :` on Z, `[ {` on -, `] }` on ^, `/ ?` on @, `= +` on [, `- _` on : | `@` and `` ` `` on the ] key (plain, ⇧); `~` on ⇧0; `^` on ⇧2; `*` on ⇧7 | nothing |
 | `en-colemak` | Colemak's letters and its own `; :` on P | `+` on ⇧0 | nothing |
-| `ko-2-set` | Jamo on the letter keys; ¥ is ₩ | | nothing |
-| `ko-bada-roman` | The QWERTY letters, read as romanized Korean (`q` is ㅊ, `x` an initial ㅇ); `;` separates syllables and ⇧; types `;`; ¥ is ₩; ⇧0 is `+`; ⇧[ and ⇧] are 「 and 」; ⌥; is `·`; ⌥⇧ + a number or symbol key types its shifted JIS character | | `{` and `}` on plain and ⇧: they are on ⌥⇧[ and ⌥⇧] |
-| `ja-romaji` | `-` ー, `,` 、, `.` 。, `/` ・, `[` 「, `]` 」; digits and other symbols full-width; ⇧7 is the apostrophe of `n'` | | Half-width characters: they are rows of the menu |
-| `ja-kana` | Kana on all 48 keys; ⇧ for small kana, を and 、。・「」; ⌥⇧ + a number or symbol key for its shifted JIS character, full-width | | The digits 1–9, the unshifted symbols, and anything half-width, as JIS kana always has |
+| `ko-2-set` | Jamo on the letter keys; ¥ is ₩; Korean marks with ⌥ (below) | | nothing |
+| `ko-bada-roman` | The QWERTY letters, read as romanized Korean (`q` is ㅊ, `x` an initial ㅇ); `;` separates syllables and ⇧; types `;`; ¥ is ₩; ⇧0 is `+`; Korean marks with ⌥ (below); ⌥⇧ + a number key types its shifted JIS character | | nothing |
+| `ja-romaji` | `-` ー, `,` 、, `.` 。, `/` ・, `[` 「, `]` 」; digits and other symbols full-width; ⇧7 is the apostrophe of `n'`; Japanese marks with ⌥ (below) | | ， ． ［ ］. Half-width characters are rows of the menu |
+| `ja-kana` | Kana on all 48 keys; ⇧ for small kana, を and 、。・「」; ⌥ + a number or symbol key for its JIS character, full-width, and ⌥⇧ for its shifted one; ⌥[ and ⌥] are 『 and 』 | | ［ ］, and anything half-width |
 | `uni-*` | none: letters, digits and Space spell the search | | |
 
 - **The Korean layouts type ₩ where ¥ is**; ⇧¥ stays `|`.
@@ -543,8 +543,29 @@ left a character with no key, it takes a free slot. The boards are drawn in
 - **`en-colemak`**: `:` is on two keys, ⇧P and its own. The JIS `;` key types o.
 - **⌥⇧0** types `0` in `ko-bada-roman` and `０` in `ja-kana`, as in bada ime 0.3.1, though ⇧0 itself
   is empty in the JIS table.
-- **`ja-kana`**: the harness sends `alt` and `shift` for the ⌥⇧ layer on every platform (Alt+Shift
-  off the Mac).
+- **`ja-kana`**: the harness sends `alt` and `shift` for the ⌥ and ⌥⇧ layers on every platform (Alt
+  and Alt+Shift off the Mac).
+
+**The marks with ⌥.** The Korean layouts and `ja-romaji` type the marks their language uses and the
+JIS keys lack. Korean marks are half-width where they have such a form, and Japanese ones full-width.
+
+| Key | Korean ⌥ | Korean ⌥⇧ | `ja-romaji` ⌥ | `ja-romaji` ⌥⇧ |
+|---|---|---|---|---|
+| `[` `]` | ｢ ｣ | 『 』 | 【 】 | 『 』 |
+| `,` `.` | 〈 〉 | 《 》 | 〈 〉 | 《 》 |
+| `;` | · | … | ‥ | … |
+| `@` | “ | ” | 々 | 〒 |
+| `:` | ‘ | ’ | | |
+| `-` | – | — | － | — |
+| `/` | ÷ | × | ／ | ÷ |
+| `^` | → | ← | → | ← |
+| ろ | ※ | ○ | ※ | 〇 |
+| ¥ | ¥ | € | ￦ | € |
+
+- They are on symbol keys only: Alt + a letter opens menus on Windows and Linux, and Alt + a digit
+  switches tabs in many Linux programs. `ja-kana` has no other key for its digits.
+- The English layouts have none. On the Mac ⌥ types macOS's own symbols there, and elsewhere Alt is
+  the app's.
 
 ### 7.5 A layout file: `bada-layout/3`
 
@@ -618,6 +639,14 @@ it on that layer, and a layout reads the staged keys only if it has a slot for e
 `Space` is staged only when every layout of the profile lists it. A press no layout has a slot for
 commits what shows: an empty slot of a typing key then types nothing, and any other key goes to the
 app.
+
+**A mark with ⌥ ends the word beside a layout that has no slot for it.** When some layouts of the
+profile have a slot for a press with ⌥ or ⌥⇧, all of them text, and another layout has none, the press
+isn't staged: what shows is committed, and then the character is typed, that of the first layout of
+the profile that has one. Staged, it would leave the other layout unable to read the word before it
+or the word after it: with English and Korean in a profile, ⌥[ after `hello` types `hello｢`. When
+every layout has a slot for it, or one has a slot that isn't text, it is staged as usual.
+`text_ends_word` (§7.5.4) is tried first.
 
 #### 7.5.2 `direct`
 
@@ -856,7 +885,8 @@ can't follow an edit:
 
 A key that types the same text in every layout compared, in whatever width, says nothing about which
 was meant: a digit beside Korean and English, or `3` beside `３`. The models don't see such a key
-unless no other key is staged, so in `2022년` and `３月` the keys after the number decide.
+unless no other key is staged, so in `2022년` and `３月` the keys after the number decide. They never see a
+press with ⌥.
 
 A Shift held a key too long is still the layout it was meant for. Typing Korean fast, the Shift for
 ㅆ or ㅒ often stays down over the next key or two, where it types the same jamo (2-set's ⇧M is ㅡ,

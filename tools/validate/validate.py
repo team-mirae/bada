@@ -44,7 +44,7 @@ JIS = {"Digit1": "1!", "Digit2": "2\"", "Digit3": "3#", "Digit4": "4$", "Digit5"
 ASCII_SYMBOLS = [chr(i) for i in range(0x21, 0x7F) if not chr(i).isalnum()]
 # What each stock layout has no base or ⇧ key for (design §6.4). None: not checked (it types no ASCII).
 CANT_TYPE = {"en-qwerty": "", "en-qwerty-us": "", "en-dvorak": "", "en-colemak": "", "ko-2-set": "",
-             "ko-bada-roman": "{}", "ja-romaji": None, "ja-kana": None,
+             "ko-bada-roman": "", "ja-romaji": None, "ja-kana": None,
              "uni-unicode": "", "uni-symbols": "", "uni-emojis": ""}
 
 failures = []

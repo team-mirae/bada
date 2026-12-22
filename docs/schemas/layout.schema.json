@@ -61,7 +61,7 @@
     },
     "keys": {
       "title": "Keys",
-      "description": "Each key's layers: base (no modifier), shift (⇧), alt (⌥) and alt_shift (⌥⇧). A layer holds one slot, {\"t\": what the key types there, \"r\": its role}, or null for a key that types nothing there. A base or shift slot left out is the JIS table's: the legend printed on a JIS keyboard, as a letter (role l) on a letter key where the way of reading has letters, and text (role x) otherwise. alt and alt_shift are the layout's only where listed: elsewhere ⌥ + the key commits what is staged and goes to the app. Space is the layout's only where listed. The keys are the 48 typing keys and Space, by KeyboardEvent.code.",
+      "description": "Each key's layers: base (no modifier), shift (⇧), alt (⌥) and alt_shift (⌥⇧). A layer holds one slot, {\"t\": what the key types there, \"r\": its role}, or null for a key that types nothing there. A base or shift slot left out is the JIS table's: the legend printed on a JIS keyboard, as a letter (role l) on a letter key where the way of reading has letters, and text (role x) otherwise. alt and alt_shift are the layout's only where listed: elsewhere ⌥ + the key commits what is staged and goes to the app. Beside a layout that has no slot for it, a text slot on alt or alt_shift ends the word: what shows is committed, then the character typed. Space is the layout's only where listed. The keys are the 48 typing keys and Space, by KeyboardEvent.code.",
       "$ref": "#/$defs/keys_any"
     },
     "text_ends_word": {

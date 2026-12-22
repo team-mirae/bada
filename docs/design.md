@@ -366,10 +366,10 @@ print the same check for any layout (§9).
 | `en-qwerty-us` | A US keyboard's symbols, key for key by position: ⇧2 `@`, ⇧6 `^`, ⇧7 `&`, ⇧8 `*`, ⇧9 `(`, ⇧0 `)`, `- _`, `= +` on ^, `[ {` on @, `] }` on [, `\ |` on ], `; :`, `' "` on : | The US `` ` ~ `` key has no JIS typing key: **`` ` `` and `~`** on ろ (plain, ⇧) | nothing. ¥ stays `¥`, with `\|` on ⇧ as well as on ⇧] |
 | `en-dvorak` | Dvorak's letters and its own symbol places: `' "` Q, `, <` W, `. >` E, `; :` Z, `[ {` on -, `] }` on ^, `/ ?` on @, `= +` on [, `- _` on : | **`@` and `` ` ``** on the `]` key (plain, ⇧); **`~`** on ⇧0; **`^`** on ⇧2; **`*`** on ⇧7 | nothing |
 | `en-colemak` | Colemak's letters and its own `; :` on P | **`+`** on ⇧0 | nothing |
-| `ko-2-set` | Jamo on the letter keys; ¥ is ₩ | | nothing |
-| `ko-bada-roman` | The QWERTY letters, read as romanized Korean (`q` is ㅊ, `x` an initial ㅇ); `;` separates syllables and ⇧; types `;`; ¥ is ₩; ⇧0 is `+`; ⇧[ and ⇧] are 「 and 」; ⌥; is `·`; ⌥⇧ + a number or symbol key types its shifted JIS character, as v1 | | `{` and `}` on plain and ⇧: they are on ⌥⇧[ and ⌥⇧] |
-| `ja-romaji` | `-` ー, `,` 、, `.` 。, `/` ・, `[` 「, `]` 」; digits and other symbols full-width (v1) | | nothing: the half-width forms are rows of the menu |
-| `ja-kana` | Kana on all 48 keys; ⇧ for small kana, を and 、。・「」; ⌥⇧ + a number or symbol key (Alt+Shift off the Mac) for its shifted JIS character, full-width, as v1 | | The digits 1–9, the unshifted symbols, and anything half-width, as JIS kana always has |
+| `ko-2-set` | Jamo on the letter keys; ¥ is ₩; Korean marks with ⌥ | | nothing |
+| `ko-bada-roman` | The QWERTY letters, read as romanized Korean (`q` is ㅊ, `x` an initial ㅇ); `;` separates syllables and ⇧; types `;`; ¥ is ₩; ⇧0 is `+`; Korean marks with ⌥; ⌥⇧ + a number key types its shifted JIS character, as v1 | | nothing |
+| `ja-romaji` | `-` ー, `,` 、, `.` 。, `/` ・, `[` 「, `]` 」; digits and other symbols full-width (v1); Japanese marks with ⌥ | | ， ． ［ ］; the half-width forms are rows of the menu |
+| `ja-kana` | Kana on all 48 keys; ⇧ for small kana, を and 、。・「」; ⌥ + a number or symbol key (Alt off the Mac) for its JIS character, full-width, and ⌥⇧ for its shifted one, as v1; ⌥[ and ⌥] are 『 and 』 | | ［ ］, and anything half-width |
 | `uni-*` | none: letters, digits and space spell the search | | |
 
 What follows from those choices:
@@ -384,9 +384,9 @@ What follows from those choices:
   It is the layout with the most to move out of code (§6.5): its file already has the spellings
   (onsets, vowels, codas, the break), but its rules (the spelling ranks first; a dictionary reading
   is never first; capitals choose brand names; a shortcut may rank first) are 530 lines of Rust.
-- **`ja-kana`** is as bada ime 0.3.1 has it: the harness sends `alt` and `shift` for the ⌥⇧ layer on
-  every platform. In a profile with an English layout the digits and the other symbols come from
-  that layout.
+- **`ja-kana`** is as bada ime 0.3.1 has it, with the unshifted characters on ⌥: the harness sends
+  `alt` and `shift` for the ⌥ and ⌥⇧ layers on every platform. In a profile with an English layout
+  the half-width digits and symbols come from that layout.
 - Not taken: JIS Korean's forms of Dvorak and Colemak (its spec §3.6.4), which move whole JIS keys
   and so lose nothing, at the price of Dvorak's and Colemak's own symbol places.
 
@@ -416,7 +416,7 @@ What a `bada-layout/3` file holds:
 
 | Part | What it says | In v1 |
 |---|---|---|
-| `keys` | Each key's layers (`base`, `shift`, `alt_shift`) and each legend's role. A slot left out is the JIS table's (§6.3) | A table in Rust, but for layout 14 |
+| `keys` | Each key's layers (`base`, `shift`, `alt`, `alt_shift`) and each legend's role. A slot left out is the JIS table's (§6.3) | A table in Rust, but for layout 14 |
 | `read` | Which general way of reading the keys: `direct`, `hangul`, `table` (romaji and the like), `kana`, `search` | The layout's own module |
 | That way's tables | Hangul: which vowels join, which finals cluster, doubling, whether a final moves on. `table`: the spellings (`"ka": "か"`) and punctuation (`","`: `"、"`). `kana`: the voicing marks | Rust code; romaji's spellings were in the JSON but not read |
 | `convert` | What turns the reading into candidates, and the data it uses, by name: `{"with": "kanji", "data": "kanji"}` | `japanese.rs`, `kanji.rs` |
@@ -849,7 +849,9 @@ Settled by the owner, 2026-11-24:
 | Custom layouts | JSON files, through the settings page, the C ABI or the CLI |
 | CLI | `bada`: `update` from GitHub releases, `version`, and every settings and profile operation |
 | Toggle | `mode.toggle`, bindable to any language key the harness detects; any chord once the OS allows it |
-| `ja-kana` | Keeps the ⌥⇧ layer (Alt+Shift off the Mac) |
+| `ja-kana` | Keeps the ⌥⇧ layer (Alt+Shift off the Mac). ⌥ alone types the unshifted characters, so the digits have a key (owner, 2026-12-23) |
+| Marks with ⌥ | The Korean layouts and `ja-romaji` type the marks the JIS keys lack with ⌥ and ⌥⇧, on symbol keys only: ⌥[ is ｢, ⌥⇧[ 『. Korean ones are half-width where they have such a form, Japanese ones full-width. `ko-bada-roman`'s 「 」 move there from ⇧[ and ⇧], which type `{` and `}` again. The English layouts have none (owner, 2026-12-23; the standard's §7.4) |
+| A mark with ⌥ beside another layout | It ends the word when a layout of the profile has no slot for it, so `hello｢` keeps its English (owner, 2026-12-23; the standard's §7.5.1) |
 | First run | No default layout and zero henkan profiles; かな or 変換 opens the settings window's onboarding (easy mode, or skip to the full settings) |
 | F keys | Per profile |
 | The key table's code | Each harness's own; no shared crate. The format, the rules and a set of test cases are the standard's, and each harness's tests replay the cases |

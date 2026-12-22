@@ -183,6 +183,18 @@ fn keep_jamo(text: &str, keep: Keep) -> String {
         .collect()
 }
 
+/// The mark a press with ⌥ types when a layout of the profile has no slot for it (§7.5.1): staged, it
+/// would leave that layout unable to read the word before it or after it. None when every layout has
+/// a slot, and when one reads the press as more than text.
+fn option_ends_word(candidates: &[Arc<Layout>], press: Press) -> Option<String> {
+    if !matches!(press.layer, Layer::Alt | Layer::AltShift) {
+        return None;
+    }
+    let slots: Vec<&Slot> = candidates.iter().filter_map(|l| l.slot(press)).collect();
+    let ends = slots.len() < candidates.len() && slots.iter().all(|s| s.role == Role::Text);
+    slots.first().filter(|_| ends).map(|s| s.text.clone())
+}
+
 impl Field {
     pub fn new(session: Arc<Session>) -> Field {
         let view = session.view();
@@ -584,9 +596,9 @@ impl Field {
             .iter()
             .map(|l| self.presses.iter().all(|&p| l.takes(p)) && models.score(l.id(), &[]).is_some())
             .collect();
-        // A press with ⌥ types the same in every layout, and so may a digit or a symbol: a key that
-        // types the same text in each layout compared, in whatever width, says nothing about which
-        // was meant, so the models see the other keys.
+        // The models have no symbol for a press with ⌥. A digit or a symbol may type the same text in
+        // each layout compared, in whatever width: it says nothing about which was meant, so the
+        // models see the other keys.
         let same = |p: Press| {
             let mut slots = candidates.iter().zip(&compared).filter(|c| *c.1).filter_map(|c| c.0.slot(p));
             let first = slots.next();
@@ -899,12 +911,10 @@ impl Field {
                     self.presses.pop();
                     self.recompute();
                 }
-                if self.has_staged() {
-                    self.choose();
-                }
-                let mut commit = if self.has_staged() { self.take_shown() } else { String::new() };
-                commit.push_str(&text);
-                return self.finish(commit, true);
+                return self.end_word(&text);
+            }
+            if let Some(text) = option_ends_word(&candidates, press) {
+                return self.end_word(&text);
             }
         }
         if self.over.is_some() || candidates.iter().any(|l| l.takes(press)) {
@@ -921,6 +931,17 @@ impl Field {
         self.choose();
         let commit = self.take_shown();
         self.finish(commit, !m.alt)
+    }
+
+    /// Commits what shows, and then a character that isn't staged.
+    fn end_word(&mut self, text: &str) -> Reply {
+        let mut commit = String::new();
+        if self.has_staged() {
+            self.choose();
+            commit = self.take_shown();
+        }
+        commit.push_str(text);
+        self.finish(commit, true)
     }
 
     /// The character a press types as it is, in a layout of the profile whose text ends the word;
